@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.UUID
@@ -127,6 +128,12 @@ class RoWriteBleManager(context: Context) {
 
     private val scanMap = linkedMapOf<String, ScannedBleDevice>()
 
+    // Debug counters (helps tune protocol from the BLE Log screen)
+    private var servicesDiscoveryStarted = false
+    private var realtimePacketCount = 0
+    private var smallPacketCount = 0
+    private var bigPacketCount = 0
+
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val dev = result.device ?: return
@@ -157,58 +164,18 @@ class RoWriteBleManager(context: Context) {
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
-                log("Ngắt kết nối (status=$status, state=$newState)")
-                cleanupGatt()
-                return
-            }
-            when (newState) {
-                BluetoothProfile.STATE_CONNECTED -> {
-                    log("Đã kết nối GATT, đang tìm service...")
-                    _connectionState.value = BleConnectionState.DISCOVERING_SERVICES
-                    gatt.requestMtu(247)
-                    mainHandler.postDelayed({ gatt.discoverServices() }, 250)
-                }
-                BluetoothProfile.STATE_DISCONNECTED -> {
-                    log("Đã ngắt kết nối thiết bị")
-                    cleanupGatt()
-                }
-            }
+            mainHandler.post { handleConnectionStateChange(gatt, status, newState) }
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            log("MTU = $mtu (status=$status)")
+            mainHandler.post {
+                log("MTU = $mtu (status=$status)")
+                startServiceDiscovery(gatt)
+            }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                log("discoverServices lỗi status=$status")
-                cleanupGatt()
-                return
-            }
-            val service = gatt.getService(RoWriteProtocol.TRANSFER_SERVICE_UUID)
-            if (service == null) {
-                log("Không tìm thấy RoWrite Service (6E400001-...)")
-                cleanupGatt()
-                return
-            }
-
-            writeCharacteristic = service.getCharacteristic(RoWriteProtocol.WRITE_CMD_UUID)
-            val notifyUuids = listOf(
-                RoWriteProtocol.REALTIME_DATA_NOTIFY_UUID,
-                RoWriteProtocol.EVENT_NOTIFY_UUID,
-                RoWriteProtocol.SMALL_DATA_NOTIFY_UUID,
-                RoWriteProtocol.BIG_DATA_NOTIFY_UUID
-            )
-            opQueue.clear()
-            opInFlight = false
-            notifyUuids.forEach { uuid ->
-                service.getCharacteristic(uuid)?.let { ch ->
-                    opQueue.add(GattOp.EnableNotify(ch))
-                }
-            }
-            log("Tìm thấy Service RoWrite! Bật ${opQueue.size} kênh Notify...")
-            pumpQueue()
+            mainHandler.post { handleServicesDiscovered(gatt, status) }
         }
 
         override fun onDescriptorWrite(
@@ -216,13 +183,13 @@ class RoWriteBleManager(context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
-            opInFlight = false
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                log("Lỗi bật notify ${descriptor.characteristic.uuid}: status=$status")
-            }
-            if (opQueue.isEmpty()) {
-                onAllNotificationsReady()
-            } else {
+            mainHandler.post {
+                opInFlight = false
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    log("Lỗi bật notify ${descriptor.characteristic.uuid}: status=$status")
+                } else {
+                    log("Bật notify OK: ${shortUuid(descriptor.characteristic.uuid)}")
+                }
                 pumpQueue()
             }
         }
@@ -232,11 +199,13 @@ class RoWriteBleManager(context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            opInFlight = false
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                log("Gửi lệnh thất bại: status=$status")
+            mainHandler.post {
+                opInFlight = false
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    log("Gửi lệnh thất bại: status=$status")
+                }
+                pumpQueue()
             }
-            pumpQueue()
         }
 
         @Deprecated("Deprecated in API 33")
@@ -244,8 +213,11 @@ class RoWriteBleManager(context: Context) {
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic
         ) {
-            val value = characteristic.value ?: return
-            handleIncomingPacket(characteristic.uuid, value)
+            // Android < 13 path. Copy the value: the characteristic buffer is reused by the stack.
+            @Suppress("DEPRECATION")
+            val value = characteristic.value?.copyOf() ?: return
+            val uuid = characteristic.uuid
+            mainHandler.post { handleIncomingPacket(uuid, value) }
         }
 
         override fun onCharacteristicChanged(
@@ -253,9 +225,88 @@ class RoWriteBleManager(context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            handleIncomingPacket(characteristic.uuid, value)
+            val uuid = characteristic.uuid
+            mainHandler.post { handleIncomingPacket(uuid, value) }
         }
     }
+
+    private fun handleConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+        if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
+            log("Ngắt kết nối (status=$status, state=$newState)")
+            cleanupGatt()
+            return
+        }
+        when (newState) {
+            BluetoothProfile.STATE_CONNECTED -> {
+                log("Đã kết nối GATT, xin MTU 247...")
+                _connectionState.value = BleConnectionState.DISCOVERING_SERVICES
+                servicesDiscoveryStarted = false
+                realtimePacketCount = 0
+                smallPacketCount = 0
+                bigPacketCount = 0
+                val mtuRequested = g.requestMtu(247)
+                if (!mtuRequested) {
+                    startServiceDiscovery(g)
+                } else {
+                    // Fallback if onMtuChanged never arrives
+                    mainHandler.postDelayed({ startServiceDiscovery(g) }, 1_500L)
+                }
+            }
+            BluetoothProfile.STATE_DISCONNECTED -> {
+                log("Đã ngắt kết nối thiết bị")
+                cleanupGatt()
+            }
+        }
+    }
+
+    private fun startServiceDiscovery(g: BluetoothGatt) {
+        if (servicesDiscoveryStarted || gatt !== g) return
+        servicesDiscoveryStarted = true
+        log("Đang tìm service...")
+        if (!g.discoverServices()) {
+            log("discoverServices() trả về false")
+        }
+    }
+
+    private fun handleServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            log("discoverServices lỗi status=$status")
+            cleanupGatt()
+            return
+        }
+        val service = gatt.getService(RoWriteProtocol.TRANSFER_SERVICE_UUID)
+        if (service == null) {
+            log("Không tìm thấy RoWrite Service (6E400001-...)")
+            cleanupGatt()
+            return
+        }
+
+        writeCharacteristic = service.getCharacteristic(RoWriteProtocol.WRITE_CMD_UUID)
+        val notifyUuids = listOf(
+            RoWriteProtocol.REALTIME_DATA_NOTIFY_UUID,
+            RoWriteProtocol.EVENT_NOTIFY_UUID,
+            RoWriteProtocol.SMALL_DATA_NOTIFY_UUID,
+            RoWriteProtocol.BIG_DATA_NOTIFY_UUID
+        )
+        opQueue.clear()
+        opInFlight = false
+        notifyUuids.forEach { uuid ->
+            service.getCharacteristic(uuid)?.let { ch ->
+                opQueue.add(GattOp.EnableNotify(ch))
+            }
+        }
+        log("Tìm thấy Service RoWrite! Bật ${opQueue.size} kênh Notify...")
+        logServices(service)
+        pumpQueue()
+    }
+
+    private fun logServices(service: BluetoothGattService) {
+        service.characteristics.forEach { ch ->
+            log("  char ${shortUuid(ch.uuid)} props=0x${Integer.toHexString(ch.properties)}")
+        }
+    }
+
+    private fun shortUuid(uuid: UUID): String = uuid.toString().substring(0, 8).uppercase()
 
     private fun onAllNotificationsReady() {
         _connectionState.value = BleConnectionState.READY
@@ -270,6 +321,10 @@ class RoWriteBleManager(context: Context) {
     private fun handleIncomingPacket(uuid: UUID, data: ByteArray) {
         when (uuid) {
             RoWriteProtocol.REALTIME_DATA_NOTIFY_UUID -> {
+                realtimePacketCount++
+                if (realtimePacketCount <= 8 || data.size % 10 != 0) {
+                    log("RX RT#$realtimePacketCount len=${data.size} [${data.toHexString()}]")
+                }
                 val points = RoWriteProtocol.parseRealtimePoints(data)
                 if (points.isNotEmpty()) {
                     _events.tryEmit(RoWriteDeviceEvent.PointsReceived(points))
@@ -283,12 +338,18 @@ class RoWriteBleManager(context: Context) {
                 _events.tryEmit(RoWriteDeviceEvent.HardwareButton(code, label))
             }
             RoWriteProtocol.SMALL_DATA_NOTIFY_UUID -> {
+                smallPacketCount++
+                log("RX SMALL#$smallPacketCount len=${data.size} [${data.toHexString()}]")
                 val frame = smallDataAssembler.append(data)
                 if (frame != null) {
                     handleControlResponse(frame)
                 }
             }
             RoWriteProtocol.BIG_DATA_NOTIFY_UUID -> {
+                bigPacketCount++
+                if (bigPacketCount <= 4) {
+                    log("RX BIG#$bigPacketCount len=${data.size} [${data.take(40).toByteArray().toHexString()}]")
+                }
                 val frame = bigDataAssembler.append(data)
                 if (frame != null) {
                     log("Nhận xong BigData cmd=${frame.command}, size=${frame.payload.size}")
@@ -447,6 +508,10 @@ class RoWriteBleManager(context: Context) {
     }
 
     fun sendCommand(cmd: Byte, payload: ByteArray = ByteArray(0)) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { sendCommand(cmd, payload) }
+            return
+        }
         val ch = writeCharacteristic ?: run {
             log("Chưa sẵn sàng ghi lệnh (WRITE_CMD null)")
             return
@@ -457,10 +522,18 @@ class RoWriteBleManager(context: Context) {
         pumpQueue()
     }
 
+    @Suppress("DEPRECATION")
     private fun pumpQueue() {
         val currentGatt = gatt ?: return
         if (opInFlight) return
-        val next = opQueue.poll() ?: return
+        val next = opQueue.poll()
+        if (next == null) {
+            // All notify subscriptions done (or skipped) -> device is ready
+            if (_connectionState.value == BleConnectionState.DISCOVERING_SERVICES && writeCharacteristic != null) {
+                onAllNotificationsReady()
+            }
+            return
+        }
         opInFlight = true
         when (next) {
             is GattOp.EnableNotify -> {
@@ -480,9 +553,7 @@ class RoWriteBleManager(context: Context) {
                 val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     currentGatt.writeDescriptor(desc, enableVal) == BluetoothStatusCodes.SUCCESS
                 } else {
-                    @Suppress("DEPRECATION")
                     desc.value = enableVal
-                    @Suppress("DEPRECATION")
                     currentGatt.writeDescriptor(desc)
                 }
                 if (!ok) {
@@ -499,11 +570,8 @@ class RoWriteBleManager(context: Context) {
                         BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     ) == BluetoothStatusCodes.SUCCESS
                 } else {
-                    @Suppress("DEPRECATION")
                     ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                    @Suppress("DEPRECATION")
                     ch.value = next.payload
-                    @Suppress("DEPRECATION")
                     currentGatt.writeCharacteristic(ch)
                 }
                 if (!ok) {
@@ -518,6 +586,7 @@ class RoWriteBleManager(context: Context) {
     private fun cleanupGatt() {
         opQueue.clear()
         opInFlight = false
+        servicesDiscoveryStarted = false
         writeCharacteristic = null
         smallDataAssembler.reset()
         bigDataAssembler.reset()
@@ -525,7 +594,7 @@ class RoWriteBleManager(context: Context) {
             try {
                 it.disconnect()
                 it.close()
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
             }
         }
         gatt = null
@@ -533,8 +602,12 @@ class RoWriteBleManager(context: Context) {
         _connectionState.value = BleConnectionState.DISCONNECTED
     }
 
+    fun clearLogs() {
+        _logs.value = emptyList()
+    }
+
     private fun log(msg: String) {
-        val current = _logs.value
-        _logs.value = (current + msg).takeLast(120)
+        val stamp = java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(java.util.Date())
+        _logs.update { (it + "$stamp $msg").takeLast(400) }
     }
 }
