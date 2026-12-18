@@ -130,6 +130,7 @@ class RoWriteBleManager(context: Context) {
 
     // Debug counters (helps tune protocol from the BLE Log screen)
     private var servicesDiscoveryStarted = false
+    private var currentMtu = 23
     private var realtimePacketCount = 0
     private var smallPacketCount = 0
     private var bigPacketCount = 0
@@ -179,6 +180,7 @@ class RoWriteBleManager(context: Context) {
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
             mainHandler.post {
                 log("MTU = $mtu (status=$status)")
+                if (status == BluetoothGatt.GATT_SUCCESS) currentMtu = mtu
                 startServiceDiscovery(gatt)
             }
         }
@@ -561,7 +563,16 @@ class RoWriteBleManager(context: Context) {
         }
         val packet = RoWriteProtocol.buildCommand(cmd, payload)
         log("TX cmd=${cmd.toInt() and 0xFF} [${packet.toHexString()}]")
-        opQueue.add(GattOp.WriteCmd(ch, packet))
+        // A single ATT write carries at most MTU-3 bytes (20 with the RY0201's MTU 23):
+        // split longer commands into consecutive writes.
+        val chunkSize = (currentMtu - 3).coerceAtLeast(20)
+        var off = 0
+        while (off < packet.size) {
+            val end = minOf(packet.size, off + chunkSize)
+            opQueue.add(GattOp.WriteCmd(ch, packet.copyOfRange(off, end)))
+            off = end
+        }
+        if (packet.size > chunkSize) log("  (chia thành ${(packet.size + chunkSize - 1) / chunkSize} gói ${chunkSize}B)")
         pumpQueue()
     }
 
@@ -630,6 +641,7 @@ class RoWriteBleManager(context: Context) {
         opQueue.clear()
         opInFlight = false
         servicesDiscoveryStarted = false
+        currentMtu = 23
         writeCharacteristic = null
         smallDataAssembler.reset()
         bigDataAssembler.reset()
