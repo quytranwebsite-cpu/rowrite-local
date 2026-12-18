@@ -1,0 +1,540 @@
+package com.local.rowrite.ble
+
+import android.annotation.SuppressLint
+import android.bluetooth.*
+import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelUuid
+import com.local.rowrite.ble.RoWriteProtocol.toHexString
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.ByteArrayOutputStream
+import java.util.ArrayDeque
+import java.util.UUID
+
+data class ScannedBleDevice(
+    val name: String,
+    val address: String,
+    val rssi: Int,
+    val device: BluetoothDevice,
+    val hasRoWriteService: Boolean
+)
+
+enum class BleConnectionState {
+    DISCONNECTED,
+    SCANNING,
+    CONNECTING,
+    DISCOVERING_SERVICES,
+    READY
+}
+
+sealed interface RoWriteDeviceEvent {
+    data class PointsReceived(val points: List<RoWriteProtocol.PenPoint>) : RoWriteDeviceEvent
+    data class HardwareButton(val eventCode: Int, val label: String) : RoWriteDeviceEvent
+    data class BatteryUpdate(val percent: Int, val charging: Boolean) : RoWriteDeviceEvent
+    data class StorageUpdate(val pageCount: Int, val usedPercent: Int) : RoWriteDeviceEvent
+    data class WorkModeChanged(val mode: Int) : RoWriteDeviceEvent
+    data class VersionInfo(val rawHex: String, val textHint: String) : RoWriteDeviceEvent
+    data class OfflinePageDownloaded(val pageIndex: Int, val rawBytes: ByteArray) : RoWriteDeviceEvent
+}
+
+private sealed interface GattOp {
+    data class EnableNotify(val characteristic: BluetoothGattCharacteristic) : GattOp
+    data class WriteCmd(val characteristic: BluetoothGattCharacteristic, val payload: ByteArray) : GattOp
+}
+
+private class PacketAssembler {
+    var command: Int = -1
+    var expectedLength: Int = 0
+    private val buffer = ByteArrayOutputStream()
+
+    fun reset() {
+        command = -1
+        expectedLength = 0
+        buffer.reset()
+    }
+
+    fun append(chunk: ByteArray): RoWriteProtocol.PacketFrame? {
+        if (command == -1) {
+            val header = RoWriteProtocol.parseHeader(chunk) ?: return null
+            command = header.command
+            expectedLength = header.totalPayloadLength.coerceAtLeast(0)
+            buffer.reset()
+            if (header.payload.isNotEmpty()) {
+                buffer.write(header.payload)
+            }
+        } else {
+            buffer.write(chunk)
+        }
+
+        return if (buffer.size() >= expectedLength) {
+            val all = buffer.toByteArray()
+            val trimmed = if (all.size > expectedLength) all.copyOf(expectedLength) else all
+            val frame = RoWriteProtocol.PacketFrame(command, expectedLength, trimmed)
+            reset()
+            frame
+        } else {
+            null
+        }
+    }
+}
+
+@SuppressLint("MissingPermission")
+class RoWriteBleManager(context: Context) {
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val bluetoothManager =
+        appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+    private val bluetoothAdapter: BluetoothAdapter?
+        get() = bluetoothManager.adapter
+
+    private val _connectionState = MutableStateFlow(BleConnectionState.DISCONNECTED)
+    val connectionState: StateFlow<BleConnectionState> = _connectionState.asStateFlow()
+
+    private val _scannedDevices = MutableStateFlow<List<ScannedBleDevice>>(emptyList())
+    val scannedDevices: StateFlow<List<ScannedBleDevice>> = _scannedDevices.asStateFlow()
+
+    private val _connectedDeviceName = MutableStateFlow<String?>(null)
+    val connectedDeviceName: StateFlow<String?> = _connectedDeviceName.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<String>>(emptyList())
+    val logs: StateFlow<List<String>> = _logs.asStateFlow()
+
+    private val _events = MutableSharedFlow<RoWriteDeviceEvent>(extraBufferCapacity = 256)
+    val events: SharedFlow<RoWriteDeviceEvent> = _events.asSharedFlow()
+
+    private var scanner: BluetoothLeScanner? = null
+    private var gatt: BluetoothGatt? = null
+    private var writeCharacteristic: BluetoothGattCharacteristic? = null
+
+    private val opQueue = ArrayDeque<GattOp>()
+    private var opInFlight = false
+
+    private val smallDataAssembler = PacketAssembler()
+    private val bigDataAssembler = PacketAssembler()
+    private var pendingOfflinePageIndex = 0
+
+    private val scanMap = linkedMapOf<String, ScannedBleDevice>()
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val dev = result.device ?: return
+            val name = dev.name ?: result.scanRecord?.deviceName ?: "Unknown BLE"
+            val uuids = result.scanRecord?.serviceUuids.orEmpty()
+            val hasService = uuids.any { it.uuid == RoWriteProtocol.TRANSFER_SERVICE_UUID }
+            val entry = ScannedBleDevice(
+                name = name,
+                address = dev.address,
+                rssi = result.rssi,
+                device = dev,
+                hasRoWriteService = hasService
+            )
+            scanMap[dev.address] = entry
+            _scannedDevices.value = scanMap.values
+                .sortedWith(
+                    compareByDescending<ScannedBleDevice> { it.hasRoWriteService }
+                        .thenByDescending { it.name.contains("RoWrite", ignoreCase = true) || it.name.contains("RY", ignoreCase = true) }
+                        .thenByDescending { it.rssi }
+                )
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            log("BLE Scan lỗi code=$errorCode")
+            _connectionState.value = BleConnectionState.DISCONNECTED
+        }
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS && newState != BluetoothProfile.STATE_CONNECTED) {
+                log("Ngắt kết nối (status=$status, state=$newState)")
+                cleanupGatt()
+                return
+            }
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    log("Đã kết nối GATT, đang tìm service...")
+                    _connectionState.value = BleConnectionState.DISCOVERING_SERVICES
+                    gatt.requestMtu(247)
+                    mainHandler.postDelayed({ gatt.discoverServices() }, 250)
+                }
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    log("Đã ngắt kết nối thiết bị")
+                    cleanupGatt()
+                }
+            }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            log("MTU = $mtu (status=$status)")
+        }
+
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                log("discoverServices lỗi status=$status")
+                cleanupGatt()
+                return
+            }
+            val service = gatt.getService(RoWriteProtocol.TRANSFER_SERVICE_UUID)
+            if (service == null) {
+                log("Không tìm thấy RoWrite Service (6E400001-...)")
+                cleanupGatt()
+                return
+            }
+
+            writeCharacteristic = service.getCharacteristic(RoWriteProtocol.WRITE_CMD_UUID)
+            val notifyUuids = listOf(
+                RoWriteProtocol.REALTIME_DATA_NOTIFY_UUID,
+                RoWriteProtocol.EVENT_NOTIFY_UUID,
+                RoWriteProtocol.SMALL_DATA_NOTIFY_UUID,
+                RoWriteProtocol.BIG_DATA_NOTIFY_UUID
+            )
+            opQueue.clear()
+            opInFlight = false
+            notifyUuids.forEach { uuid ->
+                service.getCharacteristic(uuid)?.let { ch ->
+                    opQueue.add(GattOp.EnableNotify(ch))
+                }
+            }
+            log("Tìm thấy Service RoWrite! Bật ${opQueue.size} kênh Notify...")
+            pumpQueue()
+        }
+
+        override fun onDescriptorWrite(
+            gatt: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int
+        ) {
+            opInFlight = false
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                log("Lỗi bật notify ${descriptor.characteristic.uuid}: status=$status")
+            }
+            if (opQueue.isEmpty()) {
+                onAllNotificationsReady()
+            } else {
+                pumpQueue()
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int
+        ) {
+            opInFlight = false
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                log("Gửi lệnh thất bại: status=$status")
+            }
+            pumpQueue()
+        }
+
+        @Deprecated("Deprecated in API 33")
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic
+        ) {
+            val value = characteristic.value ?: return
+            handleIncomingPacket(characteristic.uuid, value)
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray
+        ) {
+            handleIncomingPacket(characteristic.uuid, value)
+        }
+    }
+
+    private fun onAllNotificationsReady() {
+        _connectionState.value = BleConnectionState.READY
+        log("Sẵn sàng! Đang chuyển bảng sang chế độ Real-time...")
+        // Query device info & switch straight to real-time drawing mode
+        sendCommand(RoWriteProtocol.CMD_GET_VERSION)
+        sendCommand(RoWriteProtocol.CMD_GET_BATTERY_INFO)
+        sendCommand(RoWriteProtocol.CMD_GET_STORAGE_INFO)
+        setRealTimeMode()
+    }
+
+    private fun handleIncomingPacket(uuid: UUID, data: ByteArray) {
+        when (uuid) {
+            RoWriteProtocol.REALTIME_DATA_NOTIFY_UUID -> {
+                val points = RoWriteProtocol.parseRealtimePoints(data)
+                if (points.isNotEmpty()) {
+                    _events.tryEmit(RoWriteDeviceEvent.PointsReceived(points))
+                }
+            }
+            RoWriteProtocol.EVENT_NOTIFY_UUID -> {
+                val frame = RoWriteProtocol.parseHeader(data)
+                val code = frame?.command ?: (data.firstOrNull()?.toInt()?.and(0xFF) ?: -1)
+                val label = RoWriteProtocol.eventName(code)
+                log("Event: $label [${data.toHexString()}]")
+                _events.tryEmit(RoWriteDeviceEvent.HardwareButton(code, label))
+            }
+            RoWriteProtocol.SMALL_DATA_NOTIFY_UUID -> {
+                val frame = smallDataAssembler.append(data)
+                if (frame != null) {
+                    handleControlResponse(frame)
+                }
+            }
+            RoWriteProtocol.BIG_DATA_NOTIFY_UUID -> {
+                val frame = bigDataAssembler.append(data)
+                if (frame != null) {
+                    log("Nhận xong BigData cmd=${frame.command}, size=${frame.payload.size}")
+                    _events.tryEmit(
+                        RoWriteDeviceEvent.OfflinePageDownloaded(
+                            pageIndex = pendingOfflinePageIndex,
+                            rawBytes = frame.payload
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleControlResponse(frame: RoWriteProtocol.PacketFrame) {
+        val p = frame.payload
+        log("Resp cmd=${frame.command} len=${p.size} hex=[${p.toHexString()}]")
+        when (frame.command) {
+            RoWriteProtocol.CMD_SET_WORK_MODE.toInt(),
+            RoWriteProtocol.CMD_GET_WORK_MODE.toInt() -> {
+                val mode = p.lastOrNull()?.toInt()?.and(0xFF) ?: 0
+                _events.tryEmit(RoWriteDeviceEvent.WorkModeChanged(mode))
+            }
+            RoWriteProtocol.CMD_GET_BATTERY_INFO.toInt() -> {
+                // Typical format: [rc, percent, chargingFlag] or [percent, chargingFlag]
+                val percent = when {
+                    p.size >= 2 && p[0].toInt() == 0 -> p[1].toInt() and 0xFF
+                    p.isNotEmpty() -> p[0].toInt() and 0xFF
+                    else -> -1
+                }
+                val charging = p.size >= 3 && (p[2].toInt() and 0xFF) == 1
+                if (percent in 0..100) {
+                    _events.tryEmit(RoWriteDeviceEvent.BatteryUpdate(percent, charging))
+                }
+            }
+            RoWriteProtocol.CMD_GET_STORAGE_INFO.toInt() -> {
+                if (p.size >= 3) {
+                    val pages = p[1].toInt() and 0xFF
+                    val used = p[2].toInt() and 0xFF
+                    _events.tryEmit(RoWriteDeviceEvent.StorageUpdate(pages, used))
+                }
+            }
+            RoWriteProtocol.CMD_GET_VERSION.toInt() -> {
+                val ascii = p.map { b ->
+                    val c = b.toInt() and 0xFF
+                    if (c in 32..126) c.toChar() else '.'
+                }.joinToString("")
+                _events.tryEmit(RoWriteDeviceEvent.VersionInfo(p.toHexString(), ascii))
+            }
+            RoWriteProtocol.CMD_REQUEST_SECURITY_STATE.toInt() -> {
+                log("SecurityState = [${p.toHexString()}]")
+            }
+        }
+    }
+
+    fun isBluetoothEnabled(): Boolean = bluetoothAdapter?.isEnabled == true
+
+    fun startScan(filterByRoWriteService: Boolean = false) {
+        val adapter = bluetoothAdapter
+        if (adapter == null || !adapter.isEnabled) {
+            log("Bluetooth chưa bật hoặc thiết bị không hỗ trợ BLE")
+            return
+        }
+        stopScan()
+        scanMap.clear()
+        _scannedDevices.value = emptyList()
+        scanner = adapter.bluetoothLeScanner
+        val filters = if (filterByRoWriteService) {
+            listOf(
+                ScanFilter.Builder()
+                    .setServiceUuid(ParcelUuid(RoWriteProtocol.TRANSFER_SERVICE_UUID))
+                    .build()
+            )
+        } else {
+            emptyList()
+        }
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+        _connectionState.value = BleConnectionState.SCANNING
+        log("Đang quét thiết bị BLE...")
+        scanner?.startScan(filters, settings, scanCallback)
+        mainHandler.postDelayed({
+            if (_connectionState.value == BleConnectionState.SCANNING) {
+                stopScan()
+            }
+        }, 12_000L)
+    }
+
+    fun stopScan() {
+        scanner?.stopScan(scanCallback)
+        if (_connectionState.value == BleConnectionState.SCANNING) {
+            _connectionState.value = BleConnectionState.DISCONNECTED
+        }
+    }
+
+    fun connect(device: ScannedBleDevice) {
+        stopScan()
+        cleanupGatt()
+        _connectionState.value = BleConnectionState.CONNECTING
+        _connectedDeviceName.value = device.name
+        log("Đang kết nối tới ${device.name} (${device.address})...")
+        gatt = device.device.connectGatt(
+            appContext,
+            false,
+            gattCallback,
+            BluetoothDevice.TRANSPORT_LE
+        )
+    }
+
+    fun disconnect() {
+        log("Đang ngắt kết nối...")
+        cleanupGatt()
+    }
+
+    fun setRealTimeMode() {
+        sendCommand(RoWriteProtocol.CMD_SET_WORK_MODE, byteArrayOf(RoWriteProtocol.MODE_REAL_TIME))
+    }
+
+    fun setFilesSyncMode() {
+        sendCommand(RoWriteProtocol.CMD_SET_WORK_MODE, byteArrayOf(RoWriteProtocol.MODE_FILES_SYNC))
+    }
+
+    fun requestNewPageOnDevice() {
+        sendCommand(RoWriteProtocol.CMD_NEW_PAGE)
+    }
+
+    fun requestCleanPageOnDevice() {
+        sendCommand(RoWriteProtocol.CMD_CLEAN_PAGE)
+    }
+
+    fun requestBattery() {
+        sendCommand(RoWriteProtocol.CMD_GET_BATTERY_INFO)
+    }
+
+    fun requestStorageInfo() {
+        sendCommand(RoWriteProtocol.CMD_GET_STORAGE_INFO)
+    }
+
+    fun requestSecurityState() {
+        sendCommand(RoWriteProtocol.CMD_REQUEST_SECURITY_STATE)
+    }
+
+    fun requestVerifyLocalUid(uid: String = "local_rowrite_user") {
+        sendCommand(RoWriteProtocol.CMD_REQUEST_VERIFY_UID, uid.toByteArray(Charsets.UTF_8))
+    }
+
+    fun requestBindLocalUid(uid: String = "local_rowrite_user") {
+        sendCommand(RoWriteProtocol.CMD_REQUEST_BIND_UID, uid.toByteArray(Charsets.UTF_8))
+    }
+
+    fun syncOfflinePage(pageIndex: Int) {
+        pendingOfflinePageIndex = pageIndex
+        setFilesSyncMode()
+        sendCommand(RoWriteProtocol.CMD_GET_PAGE, RoWriteProtocol.intToBigEndian4(pageIndex))
+    }
+
+    fun sendCommand(cmd: Byte, payload: ByteArray = ByteArray(0)) {
+        val ch = writeCharacteristic ?: run {
+            log("Chưa sẵn sàng ghi lệnh (WRITE_CMD null)")
+            return
+        }
+        val packet = RoWriteProtocol.buildCommand(cmd, payload)
+        log("TX cmd=${cmd.toInt() and 0xFF} [${packet.toHexString()}]")
+        opQueue.add(GattOp.WriteCmd(ch, packet))
+        pumpQueue()
+    }
+
+    private fun pumpQueue() {
+        val currentGatt = gatt ?: return
+        if (opInFlight) return
+        val next = opQueue.poll() ?: return
+        opInFlight = true
+        when (next) {
+            is GattOp.EnableNotify -> {
+                val ch = next.characteristic
+                currentGatt.setCharacteristicNotification(ch, true)
+                val desc = ch.getDescriptor(RoWriteProtocol.CCCD_UUID)
+                if (desc == null) {
+                    opInFlight = false
+                    pumpQueue()
+                    return
+                }
+                val enableVal = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                } else {
+                    BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                }
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    currentGatt.writeDescriptor(desc, enableVal) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    desc.value = enableVal
+                    @Suppress("DEPRECATION")
+                    currentGatt.writeDescriptor(desc)
+                }
+                if (!ok) {
+                    opInFlight = false
+                    pumpQueue()
+                }
+            }
+            is GattOp.WriteCmd -> {
+                val ch = next.characteristic
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    currentGatt.writeCharacteristic(
+                        ch,
+                        next.payload,
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    ) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    @Suppress("DEPRECATION")
+                    ch.value = next.payload
+                    @Suppress("DEPRECATION")
+                    currentGatt.writeCharacteristic(ch)
+                }
+                if (!ok) {
+                    opInFlight = false
+                    log("writeCharacteristic trả về false")
+                    pumpQueue()
+                }
+            }
+        }
+    }
+
+    private fun cleanupGatt() {
+        opQueue.clear()
+        opInFlight = false
+        writeCharacteristic = null
+        smallDataAssembler.reset()
+        bigDataAssembler.reset()
+        gatt?.let {
+            try {
+                it.disconnect()
+                it.close()
+            } catch (_: Throwable) {
+            }
+        }
+        gatt = null
+        _connectedDeviceName.value = null
+        _connectionState.value = BleConnectionState.DISCONNECTED
+    }
+
+    private fun log(msg: String) {
+        val current = _logs.value
+        _logs.value = (current + msg).takeLast(120)
+    }
+}
