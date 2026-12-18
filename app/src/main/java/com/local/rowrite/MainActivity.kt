@@ -35,7 +35,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -63,6 +65,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun RoWriteScreen(viewModel: RoWriteViewModel) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val uiState by viewModel.uiState.collectAsState()
     val connState by viewModel.connectionState.collectAsState()
     val scannedDevices by viewModel.scannedDevices.collectAsState()
@@ -115,7 +118,7 @@ fun RoWriteScreen(viewModel: RoWriteViewModel) {
             TopAppBar(
                 title = {
                     Column {
-                        Text("RoWrite Local", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        Text("QUYTM ROWRITE", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                         Text(
                             text = connectedName?.let { "$it • ${uiState.statusBanner}" }
                                 ?: uiState.statusBanner,
@@ -151,7 +154,7 @@ fun RoWriteScreen(viewModel: RoWriteViewModel) {
                         )
                     }
                     IconButton(onClick = { showDebugSheet = true }) {
-                        Icon(Icons.Default.Terminal, contentDescription = "BLE Log")
+                        Icon(Icons.Default.BugReport, contentDescription = "BLE Log")
                     }
                     Box {
                         IconButton(onClick = { showExportMenu = true }) {
@@ -415,6 +418,15 @@ fun RoWriteScreen(viewModel: RoWriteViewModel) {
                     }
                     OutlinedButton(onClick = { viewModel.bleManager.requestVerifyLocalUid() }) {
                         Text("Verify UID", fontSize = 12.sp)
+                    }
+                    OutlinedButton(onClick = {
+                        clipboard.setText(AnnotatedString(logs.joinToString("\n")))
+                        Toast.makeText(context, "Đã copy ${logs.size} dòng log", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Text("Copy log", fontSize = 12.sp)
+                    }
+                    OutlinedButton(onClick = { viewModel.bleManager.clearLogs() }) {
+                        Text("Xóa log", fontSize = 12.sp)
                     }
                 }
                 Spacer(Modifier.height(10.dp))

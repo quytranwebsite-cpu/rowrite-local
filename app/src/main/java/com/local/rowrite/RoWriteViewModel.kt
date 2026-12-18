@@ -293,14 +293,14 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     fun exportPngAndNotify(): String {
         val s = _uiState.value
         val uri = ExportHelper.exportPng(
-            getApplication(),
+            getApplication<Application>(),
             s.currentPage,
             s.dynamicMaxX,
             s.dynamicMaxY,
             s.usePressure
         )
         return if (uri != null) {
-            ExportHelper.shareFile(getApplication(), uri, "image/png")
+            ExportHelper.shareFile(getApplication<Application>(), uri, "image/png")
             "Đã lưu PNG vào Pictures/RoWriteLocal"
         } else {
             "Lỗi xuất PNG"
@@ -310,14 +310,14 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     fun exportSvgAndNotify(): String {
         val s = _uiState.value
         val uri = ExportHelper.exportSvg(
-            getApplication(),
+            getApplication<Application>(),
             s.currentPage,
             s.dynamicMaxX,
             s.dynamicMaxY,
             s.usePressure
         )
         return if (uri != null) {
-            ExportHelper.shareFile(getApplication(), uri, "image/svg+xml")
+            ExportHelper.shareFile(getApplication<Application>(), uri, "image/svg+xml")
             "Đã lưu SVG vào Documents/RoWriteLocal"
         } else {
             "Lỗi xuất SVG"
@@ -327,7 +327,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     private fun savePages() {
         try {
             storageFile.writeText(PageStorage.toJson(_uiState.value.pages))
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
         }
     }
 
@@ -341,7 +341,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
                     currentPageIndex = loaded.lastIndex
                 )
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
         }
     }
 
