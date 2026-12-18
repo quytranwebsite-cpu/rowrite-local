@@ -154,7 +154,11 @@ object ExportHelper {
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "Chia sẻ ghi chú"))
+        val chooser = Intent.createChooser(intent, "Chia sẻ ghi chú").apply {
+            // Called with the Application context from the ViewModel, so a new task is required.
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooser)
     }
 
     fun strokeWidth(baseWidth: Float, pressure: Float, usePressure: Boolean): Float {
