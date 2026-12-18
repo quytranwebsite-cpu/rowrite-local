@@ -168,11 +168,17 @@ object RoWriteProtocol {
         return PacketFrame(command = cmd, totalPayloadLength = payloadLen, payload = body)
     }
 
+    /** GET_VERSION payload: [status]['1']['0']['7'][hw][fwCode u16] -> "1.0.7" */
+    fun parseFirmware(payload: ByteArray): String {
+        if (payload.size < 4) return "?"
+        return "${(payload[1].toInt() and 0xFF) - 48}.${(payload[2].toInt() and 0xFF) - 48}.${(payload[3].toInt() and 0xFF) - 48}"
+    }
+
     fun eventName(eventCode: Int): String = when (eventCode) {
         EVENT_LOW_POWER -> "Pin yếu"
         EVENT_FULL_STORAGE -> "Bộ nhớ bảng đầy"
         EVENT_LESS_STORAGE -> "Bộ nhớ bảng sắp đầy"
-        EVENT_NEW_NOTE_COMPLETED -> "Hoàn tất trang mới"
+        EVENT_NEW_NOTE_COMPLETED -> "Bảng đã lưu trang"
         EVENT_CLEAN_PAGE -> "Xóa trang trên bảng"
         EVENT_CREATE_NEW_PAGE -> "Tạo trang mới trên bảng"
         EVENT_BUTTON_1_TAP -> "Bấm nút 1 trên bảng"

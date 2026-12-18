@@ -48,7 +48,26 @@ sealed interface RoWriteDeviceEvent {
     data class WorkModeChanged(val mode: Int) : RoWriteDeviceEvent
     data class VersionInfo(val rawHex: String, val textHint: String) : RoWriteDeviceEvent
     data class OfflinePageDownloaded(val pageIndex: Int, val rawBytes: ByteArray) : RoWriteDeviceEvent
+    data class SyncFinished(val total: Int) : RoWriteDeviceEvent
 }
+
+data class DeviceInfo(
+    val name: String? = null,
+    val address: String? = null,
+    val firmware: String? = null,
+    val batteryPercent: Int? = null,
+    val charging: Boolean = false,
+    val pageCount: Int? = null,
+    val usedBytes: Long = 0,
+    val totalBytes: Long = 0,
+    val workMode: Int = 0
+)
+
+data class SyncState(
+    val active: Boolean = false,
+    val current: Int = 0,
+    val total: Int = 0
+)
 
 private sealed interface GattOp {
     data class EnableNotify(val characteristic: BluetoothGattCharacteristic) : GattOp
@@ -114,6 +133,26 @@ class RoWriteBleManager(context: Context) {
 
     private val _events = MutableSharedFlow<RoWriteDeviceEvent>(extraBufferCapacity = 256)
     val events: SharedFlow<RoWriteDeviceEvent> = _events.asSharedFlow()
+
+    private val _deviceInfo = MutableStateFlow(DeviceInfo())
+    val deviceInfo: StateFlow<DeviceInfo> = _deviceInfo.asStateFlow()
+
+    private val _syncState = MutableStateFlow(SyncState())
+    val syncState: StateFlow<SyncState> = _syncState.asStateFlow()
+
+    /** Dump every offline page as hex into the log (for protocol debugging). */
+    var verboseLog = false
+
+    /** Download all pages from the pad right after connecting (like the original app). */
+    var autoSyncOnConnect = true
+
+    private val prefs = appContext.getSharedPreferences("rowrite_ble", Context.MODE_PRIVATE)
+
+    // Offline sync queue
+    private val syncQueue = ArrayDeque<Int>()
+    private var syncTotal = 0
+    private var syncSeq = 0
+    private var autoSyncPending = false
 
     private var scanner: BluetoothLeScanner? = null
     private var gatt: BluetoothGatt? = null
@@ -323,6 +362,9 @@ class RoWriteBleManager(context: Context) {
         _connectionState.value = BleConnectionState.READY
         log("Sẵn sàng! Đang chuyển bảng sang chế độ Real-time...")
         // Query device info & switch straight to real-time drawing mode
+        // Same order as the original app: version -> battery -> storage -> real-time mode.
+        // With auto-sync on, the storage answer starts downloading the pad's pages.
+        autoSyncPending = autoSyncOnConnect
         sendCommand(RoWriteProtocol.CMD_GET_VERSION)
         sendCommand(RoWriteProtocol.CMD_GET_BATTERY_INFO)
         sendCommand(RoWriteProtocol.CMD_GET_STORAGE_INFO)
@@ -342,11 +384,18 @@ class RoWriteBleManager(context: Context) {
                 }
             }
             RoWriteProtocol.EVENT_NOTIFY_UUID -> {
+                // Frame: [eventCode][frameLen u32][data]
                 val frame = RoWriteProtocol.parseHeader(data)
                 val code = frame?.command ?: (data.firstOrNull()?.toInt()?.and(0xFF) ?: -1)
                 val label = RoWriteProtocol.eventName(code)
                 log("Event: $label [${data.toHexString()}]")
                 _events.tryEmit(RoWriteDeviceEvent.HardwareButton(code, label))
+                if (code == RoWriteProtocol.EVENT_NEW_NOTE_COMPLETED ||
+                    code == RoWriteProtocol.EVENT_CREATE_NEW_PAGE
+                ) {
+                    // Page count on the pad changed
+                    requestStorageInfo()
+                }
             }
             RoWriteProtocol.SMALL_DATA_NOTIFY_UUID -> {
                 smallPacketCount++
@@ -383,12 +432,77 @@ class RoWriteBleManager(context: Context) {
         log("Trang #$pageIdx status=$status dataLen=$dataLen")
         val strokeData = p.copyOfRange(9, minOf(p.size, 9 + dataLen.coerceAtLeast(0)))
         saveRawPage(pageIdx, p)
-        dumpHex("PAGE#$pageIdx", strokeData)
+        if (verboseLog) dumpHex("PAGE#$pageIdx", strokeData)
         if (status == 0) {
             _events.tryEmit(RoWriteDeviceEvent.OfflinePageDownloaded(pageIdx, strokeData))
         }
-        // Back to live drawing after sync
+        continueSync()
+    }
+
+    /** Download every page stored on the pad, one after another. */
+    fun syncAllPages() {
+        val count = _deviceInfo.value.pageCount
+        if (count == null) {
+            autoSyncPending = true
+            requestStorageInfo()
+            return
+        }
+        if (count <= 0) {
+            log("Bảng không có trang nào để đồng bộ")
+            _events.tryEmit(RoWriteDeviceEvent.SyncFinished(0))
+            return
+        }
+        syncQueue.clear()
+        for (i in 0 until count) syncQueue.add(i)
+        syncTotal = count
+        log("Bắt đầu đồng bộ $count trang từ bảng...")
+        setFilesSyncMode()
+        requestNextSyncPage()
+    }
+
+    fun cancelSync() {
+        if (!_syncState.value.active) return
+        syncQueue.clear()
+        sendCommand(RoWriteProtocol.CMD_CANCEL_NOTE_SYNC)
+        finishSync()
+    }
+
+    private fun requestNextSyncPage() {
+        val idx = syncQueue.poll()
+        if (idx == null) {
+            finishSync()
+            return
+        }
+        _syncState.value = SyncState(active = true, current = idx + 1, total = syncTotal)
+        pendingOfflinePageIndex = idx
+        bigDataAssembler.reset()
+        sendCommand(RoWriteProtocol.CMD_GET_PAGE, RoWriteProtocol.intToBigEndian4(idx))
+        // Watchdog: skip the page if nothing arrives
+        val mySeq = ++syncSeq
+        mainHandler.postDelayed({
+            if (_syncState.value.active && syncSeq == mySeq) {
+                log("Hết thời gian chờ trang #$idx, bỏ qua")
+                requestNextSyncPage()
+            }
+        }, 20_000L)
+    }
+
+    private fun continueSync() {
+        if (_syncState.value.active) {
+            requestNextSyncPage()
+        } else {
+            // Single manual page sync -> back to live drawing
+            setRealTimeMode()
+        }
+    }
+
+    private fun finishSync() {
+        syncSeq++
+        val total = syncTotal
+        _syncState.value = SyncState()
         setRealTimeMode()
+        log("Đồng bộ xong $total trang")
+        _events.tryEmit(RoWriteDeviceEvent.SyncFinished(total))
     }
 
     private fun dumpHex(tag: String, bytes: ByteArray) {
@@ -419,6 +533,7 @@ class RoWriteBleManager(context: Context) {
             RoWriteProtocol.CMD_SET_WORK_MODE.toInt(),
             RoWriteProtocol.CMD_GET_WORK_MODE.toInt() -> {
                 val mode = p.getOrNull(1)?.toInt()?.and(0xFF) ?: 0
+                _deviceInfo.update { it.copy(workMode = mode) }
                 _events.tryEmit(RoWriteDeviceEvent.WorkModeChanged(mode))
             }
             RoWriteProtocol.CMD_GET_BATTERY_INFO.toInt() -> {
@@ -426,6 +541,7 @@ class RoWriteBleManager(context: Context) {
                 val percent = p.getOrNull(1)?.toInt()?.and(0xFF) ?: -1
                 val charging = (p.getOrNull(2)?.toInt()?.and(0xFF) ?: 0) == 1
                 if (percent in 0..100) {
+                    _deviceInfo.update { it.copy(batteryPercent = percent, charging = charging) }
                     _events.tryEmit(RoWriteDeviceEvent.BatteryUpdate(percent, charging))
                 }
             }
@@ -436,16 +552,19 @@ class RoWriteBleManager(context: Context) {
                     val used = RoWriteProtocol.parseUInt32BE(p, 5)
                     val pages = RoWriteProtocol.parseUInt32BE(p, 9).toInt()
                     log("Bộ nhớ: $pages trang, đã dùng $used / $total bytes")
+                    _deviceInfo.update { it.copy(pageCount = pages, usedBytes = used, totalBytes = total) }
                     _events.tryEmit(RoWriteDeviceEvent.StorageUpdate(pages, used, total))
+                    if (autoSyncPending) {
+                        autoSyncPending = false
+                        syncAllPages()
+                    }
                 }
             }
             RoWriteProtocol.CMD_GET_VERSION.toInt() -> {
                 val body = p.drop(1)
-                val ascii = body.map { b ->
-                    val c = b.toInt() and 0xFF
-                    if (c in 32..126) c.toChar() else '.'
-                }.joinToString("")
-                _events.tryEmit(RoWriteDeviceEvent.VersionInfo(body.toByteArray().toHexString(), ascii))
+                val fw = RoWriteProtocol.parseFirmware(p)
+                _deviceInfo.update { it.copy(firmware = fw) }
+                _events.tryEmit(RoWriteDeviceEvent.VersionInfo(body.toByteArray().toHexString(), fw))
             }
         }
     }
@@ -492,17 +611,50 @@ class RoWriteBleManager(context: Context) {
     }
 
     fun connect(device: ScannedBleDevice) {
+        connectDevice(device.device, device.name)
+    }
+
+    private fun connectDevice(device: BluetoothDevice, name: String) {
         stopScan()
         cleanupGatt()
         _connectionState.value = BleConnectionState.CONNECTING
-        _connectedDeviceName.value = device.name
-        log("Đang kết nối tới ${device.name} (${device.address})...")
-        gatt = device.device.connectGatt(
+        _connectedDeviceName.value = name
+        _deviceInfo.value = DeviceInfo(name = name, address = device.address)
+        prefs.edit().putString("last_addr", device.address).putString("last_name", name).apply()
+        log("Đang kết nối tới $name (${device.address})...")
+        gatt = device.connectGatt(
             appContext,
             false,
             gattCallback,
             BluetoothDevice.TRANSPORT_LE
         )
+    }
+
+    fun lastDeviceName(): String? = prefs.getString("last_name", null)
+
+    /** Reconnect to the last used pad without scanning. Returns false if none is remembered. */
+    fun reconnectLast(): Boolean {
+        val addr = prefs.getString("last_addr", null) ?: return false
+        val adapter = bluetoothAdapter ?: return false
+        if (!adapter.isEnabled) return false
+        if (_connectionState.value != BleConnectionState.DISCONNECTED) return true
+        return try {
+            val dev = adapter.getRemoteDevice(addr)
+            connectDevice(dev, prefs.getString("last_name", null) ?: addr)
+            true
+        } catch (e: Throwable) {
+            log("Không kết nối lại được: ${e.message}")
+            false
+        }
+    }
+
+    fun forgetLastDevice() {
+        prefs.edit().remove("last_addr").remove("last_name").apply()
+    }
+
+    fun deleteAllPagesOnDevice() {
+        sendCommand(RoWriteProtocol.CMD_DELETE_ALL_PAGE)
+        mainHandler.postDelayed({ requestStorageInfo() }, 1_500L)
     }
 
     fun disconnect() {
@@ -536,14 +688,6 @@ class RoWriteBleManager(context: Context) {
 
     fun requestSecurityState() {
         sendCommand(RoWriteProtocol.CMD_REQUEST_SECURITY_STATE)
-    }
-
-    fun requestVerifyLocalUid(uid: String = "local_rowrite_user") {
-        sendCommand(RoWriteProtocol.CMD_REQUEST_VERIFY_UID, uid.toByteArray(Charsets.UTF_8))
-    }
-
-    fun requestBindLocalUid(uid: String = "local_rowrite_user") {
-        sendCommand(RoWriteProtocol.CMD_REQUEST_BIND_UID, uid.toByteArray(Charsets.UTF_8))
     }
 
     fun syncOfflinePage(pageIndex: Int) {
@@ -653,7 +797,12 @@ class RoWriteBleManager(context: Context) {
             }
         }
         gatt = null
+        syncQueue.clear()
+        syncSeq++
+        autoSyncPending = false
+        _syncState.value = SyncState()
         _connectedDeviceName.value = null
+        _deviceInfo.update { DeviceInfo(name = it.name, address = it.address) }
         _connectionState.value = BleConnectionState.DISCONNECTED
     }
 
