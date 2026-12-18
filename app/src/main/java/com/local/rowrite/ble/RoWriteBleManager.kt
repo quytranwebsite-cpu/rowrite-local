@@ -44,7 +44,7 @@ sealed interface RoWriteDeviceEvent {
     data class PointsReceived(val points: List<RoWriteProtocol.PenPoint>) : RoWriteDeviceEvent
     data class HardwareButton(val eventCode: Int, val label: String) : RoWriteDeviceEvent
     data class BatteryUpdate(val percent: Int, val charging: Boolean) : RoWriteDeviceEvent
-    data class StorageUpdate(val pageCount: Int, val usedPercent: Int) : RoWriteDeviceEvent
+    data class StorageUpdate(val pageCount: Int, val usedBytes: Long, val totalBytes: Long) : RoWriteDeviceEvent
     data class WorkModeChanged(val mode: Int) : RoWriteDeviceEvent
     data class VersionInfo(val rawHex: String, val textHint: String) : RoWriteDeviceEvent
     data class OfflinePageDownloaded(val pageIndex: Int, val rawBytes: ByteArray) : RoWriteDeviceEvent
@@ -347,60 +347,94 @@ class RoWriteBleManager(context: Context) {
             }
             RoWriteProtocol.BIG_DATA_NOTIFY_UUID -> {
                 bigPacketCount++
-                if (bigPacketCount <= 4) {
-                    log("RX BIG#$bigPacketCount len=${data.size} [${data.take(40).toByteArray().toHexString()}]")
+                if (bigPacketCount <= 3) {
+                    log("RX BIG#$bigPacketCount len=${data.size} [${data.toHexString()}]")
                 }
                 val frame = bigDataAssembler.append(data)
                 if (frame != null) {
-                    log("Nhận xong BigData cmd=${frame.command}, size=${frame.payload.size}")
-                    _events.tryEmit(
-                        RoWriteDeviceEvent.OfflinePageDownloaded(
-                            pageIndex = pendingOfflinePageIndex,
-                            rawBytes = frame.payload
-                        )
-                    )
+                    handleBigFrame(frame)
                 }
             }
         }
     }
 
+    private fun handleBigFrame(frame: RoWriteProtocol.PacketFrame) {
+        val p = frame.payload
+        log("Nhận xong BigData cmd=${frame.command}, payload=${p.size} bytes (${bigPacketCount} gói)")
+        bigPacketCount = 0
+        if (frame.command != RoWriteProtocol.CMD_GET_PAGE.toInt() || p.size < 9) {
+            dumpHex("BIG", p)
+            return
+        }
+        val status = p[0].toInt() and 0xFF
+        val pageIdx = RoWriteProtocol.parseUInt32BE(p, 1).toInt()
+        val dataLen = RoWriteProtocol.parseUInt32BE(p, 5).toInt()
+        log("Trang #$pageIdx status=$status dataLen=$dataLen")
+        val strokeData = p.copyOfRange(9, minOf(p.size, 9 + dataLen.coerceAtLeast(0)))
+        saveRawPage(pageIdx, p)
+        dumpHex("PAGE#$pageIdx", strokeData)
+        if (status == 0) {
+            _events.tryEmit(RoWriteDeviceEvent.OfflinePageDownloaded(pageIdx, strokeData))
+        }
+        // Back to live drawing after sync
+        setRealTimeMode()
+    }
+
+    private fun dumpHex(tag: String, bytes: ByteArray) {
+        val lineSize = 60
+        var off = 0
+        while (off < bytes.size) {
+            val end = minOf(bytes.size, off + lineSize)
+            log("$tag @$off: ${bytes.copyOfRange(off, end).toHexString()}")
+            off = end
+        }
+    }
+
+    private fun saveRawPage(pageIdx: Int, payload: ByteArray) {
+        try {
+            val dir = java.io.File(appContext.filesDir, "raw_pages").apply { mkdirs() }
+            java.io.File(dir, "page_$pageIdx.bin").writeBytes(payload)
+        } catch (e: Throwable) {
+            log("Không lưu được raw page: ${e.message}")
+        }
+    }
+
     private fun handleControlResponse(frame: RoWriteProtocol.PacketFrame) {
         val p = frame.payload
-        log("Resp cmd=${frame.command} len=${p.size} hex=[${p.toHexString()}]")
+        val status = p.firstOrNull()?.toInt()?.and(0xFF) ?: -1
+        log("Resp cmd=${frame.command} status=$status data=[${p.drop(1).toByteArray().toHexString()}]")
+        if (status != 0) return
         when (frame.command) {
             RoWriteProtocol.CMD_SET_WORK_MODE.toInt(),
             RoWriteProtocol.CMD_GET_WORK_MODE.toInt() -> {
-                val mode = p.lastOrNull()?.toInt()?.and(0xFF) ?: 0
+                val mode = p.getOrNull(1)?.toInt()?.and(0xFF) ?: 0
                 _events.tryEmit(RoWriteDeviceEvent.WorkModeChanged(mode))
             }
             RoWriteProtocol.CMD_GET_BATTERY_INFO.toInt() -> {
-                // Typical format: [rc, percent, chargingFlag] or [percent, chargingFlag]
-                val percent = when {
-                    p.size >= 2 && p[0].toInt() == 0 -> p[1].toInt() and 0xFF
-                    p.isNotEmpty() -> p[0].toInt() and 0xFF
-                    else -> -1
-                }
-                val charging = p.size >= 3 && (p[2].toInt() and 0xFF) == 1
+                // [status][percent][charging]
+                val percent = p.getOrNull(1)?.toInt()?.and(0xFF) ?: -1
+                val charging = (p.getOrNull(2)?.toInt()?.and(0xFF) ?: 0) == 1
                 if (percent in 0..100) {
                     _events.tryEmit(RoWriteDeviceEvent.BatteryUpdate(percent, charging))
                 }
             }
             RoWriteProtocol.CMD_GET_STORAGE_INFO.toInt() -> {
-                if (p.size >= 3) {
-                    val pages = p[1].toInt() and 0xFF
-                    val used = p[2].toInt() and 0xFF
-                    _events.tryEmit(RoWriteDeviceEvent.StorageUpdate(pages, used))
+                // [status][total u32][used u32][pages u32] (tentative, from RY0201 log)
+                if (p.size >= 13) {
+                    val total = RoWriteProtocol.parseUInt32BE(p, 1)
+                    val used = RoWriteProtocol.parseUInt32BE(p, 5)
+                    val pages = RoWriteProtocol.parseUInt32BE(p, 9).toInt()
+                    log("Bộ nhớ: $pages trang, đã dùng $used / $total bytes")
+                    _events.tryEmit(RoWriteDeviceEvent.StorageUpdate(pages, used, total))
                 }
             }
             RoWriteProtocol.CMD_GET_VERSION.toInt() -> {
-                val ascii = p.map { b ->
+                val body = p.drop(1)
+                val ascii = body.map { b ->
                     val c = b.toInt() and 0xFF
                     if (c in 32..126) c.toChar() else '.'
                 }.joinToString("")
-                _events.tryEmit(RoWriteDeviceEvent.VersionInfo(p.toHexString(), ascii))
-            }
-            RoWriteProtocol.CMD_REQUEST_SECURITY_STATE.toInt() -> {
-                log("SecurityState = [${p.toHexString()}]")
+                _events.tryEmit(RoWriteDeviceEvent.VersionInfo(body.toByteArray().toHexString(), ascii))
             }
         }
     }

@@ -124,17 +124,48 @@ object RoWriteProtocol {
     }
 
     /**
-     * Parses offline page raw stroke bytes (from BIG_DATA_NOTIFY) where compressed or 10-byte records
-     * are unpacked. Standard 10-byte records share the same 10-byte layout.
+     * Offline page stroke data (verified from RY0201 log 2026-12-18):
+     * records are 6 bytes [x u16 BE][y u16 BE][pressure u16 BE]; right after the first
+     * pressed point of a stroke the firmware inserts a 4-byte timestamp (u32 BE).
+     * The timestamp is detected heuristically (next 6 bytes must be a point close to the
+     * current one), so stray layouts don't break decoding.
      */
-    fun parseRawPoints10Byte(data: ByteArray): List<PenPoint> = parseRealtimePoints(data)
+    fun parseOfflinePage(data: ByteArray): List<PenPoint> {
+        val points = ArrayList<PenPoint>(data.size / 6)
+        var i = 0
+        var prevPressure = 0
+        var lastTime = 0L
+        while (i + 6 <= data.size) {
+            val x = parseUInt16BE(data, i)
+            val y = parseUInt16BE(data, i + 2)
+            val p = parseUInt16BE(data, i + 4)
+            i += 6
+            if (p > 0 && prevPressure == 0 && i + 10 <= data.size) {
+                val nx = parseUInt16BE(data, i + 4)
+                val ny = parseUInt16BE(data, i + 6)
+                if (kotlin.math.abs(nx - x) < 300 && kotlin.math.abs(ny - y) < 300) {
+                    lastTime = parseUInt32BE(data, i)
+                    i += 4
+                }
+            }
+            points.add(PenPoint(x = x, y = y, pressure = p, time = lastTime))
+            prevPressure = p
+        }
+        return points
+    }
 
+    /**
+     * Frame header on SMALL/BIG notify: [cmd 1B][frameLen u32 BE][payload].
+     * frameLen is the TOTAL frame length including the 5-byte header (verified on RY0201).
+     * Response payloads start with a status byte (0 = OK).
+     */
     fun parseHeader(data: ByteArray): PacketFrame? {
         if (data.size < 5) return null
         val cmd = data[0].toInt() and 0xFF
-        val totalLen = parseUInt32BE(data, 1).toInt()
+        val frameLen = parseUInt32BE(data, 1).toInt()
+        val payloadLen = (frameLen - 5).coerceAtLeast(0)
         val body = if (data.size > 5) data.copyOfRange(5, data.size) else ByteArray(0)
-        return PacketFrame(command = cmd, totalPayloadLength = totalLen, payload = body)
+        return PacketFrame(command = cmd, totalPayloadLength = payloadLen, payload = body)
     }
 
     fun eventName(eventCode: Int): String = when (eventCode) {
