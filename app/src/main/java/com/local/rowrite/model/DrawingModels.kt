@@ -3,6 +3,19 @@ package com.local.rowrite.model
 import org.json.JSONArray
 import org.json.JSONObject
 
+/**
+ * Paper / sensor geometry of the Royole RoWrite RY0201 (A5 portrait).
+ * Derived from the original app (NoteHelper): sensor * 0.11953514 -> 1080 x 1512 canvas.
+ */
+object PaperSpec {
+    const val SENSOR_WIDTH = 9035f
+    const val SENSOR_HEIGHT = 12649f
+    const val MAX_PRESSURE = 2047f
+    const val ASPECT = SENSOR_WIDTH / SENSOR_HEIGHT
+}
+
+enum class DrawTool { PEN, HIGHLIGHTER, ERASER }
+
 data class StrokePoint(
     val x: Float,
     val y: Float,
@@ -13,21 +26,19 @@ data class StrokePoint(
 data class InkStroke(
     val points: List<StrokePoint>,
     val colorArgb: Long = 0xFF111827,
-    val baseWidth: Float = 4f
+    val baseWidth: Float = 4f,
+    val highlighter: Boolean = false
 )
 
 data class NotePage(
     val id: Int,
     val title: String,
     val strokes: List<InkStroke> = emptyList(),
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val important: Boolean = false,
+    /** Hash of the raw device page this note was imported from (to avoid duplicate imports). */
+    val syncKey: String? = null
 )
-
-enum class PaperAspect(val label: String, val width: Float, val height: Float) {
-    A5_PORTRAIT("Dọc (A5)", 9039f, 12800f),
-    A5_LANDSCAPE("Ngang (A5)", 12800f, 9039f),
-    LARGE_PORTRAIT("Khổ lớn", 14800f, 21000f)
-}
 
 object PageStorage {
     fun toJson(pages: List<NotePage>): String {
@@ -37,11 +48,14 @@ object PageStorage {
             pObj.put("id", page.id)
             pObj.put("title", page.title)
             pObj.put("createdAt", page.createdAt)
+            pObj.put("important", page.important)
+            if (page.syncKey != null) pObj.put("syncKey", page.syncKey)
             val strokesArr = JSONArray()
             for (s in page.strokes) {
                 val sObj = JSONObject()
                 sObj.put("color", s.colorArgb)
                 sObj.put("width", s.baseWidth.toDouble())
+                sObj.put("hl", s.highlighter)
                 val ptsArr = JSONArray()
                 for (pt in s.points) {
                     val ptArr = JSONArray()
@@ -86,7 +100,8 @@ object PageStorage {
                     InkStroke(
                         points = pts,
                         colorArgb = sObj.optLong("color", 0xFF111827),
-                        baseWidth = sObj.optDouble("width", 4.0).toFloat()
+                        baseWidth = sObj.optDouble("width", 4.0).toFloat(),
+                        highlighter = sObj.optBoolean("hl", false)
                     )
                 )
             }
@@ -95,7 +110,9 @@ object PageStorage {
                     id = pObj.getInt("id"),
                     title = pObj.getString("title"),
                     strokes = strokes,
-                    createdAt = pObj.optLong("createdAt", System.currentTimeMillis())
+                    createdAt = pObj.optLong("createdAt", System.currentTimeMillis()),
+                    important = pObj.optBoolean("important", false),
+                    syncKey = if (pObj.has("syncKey")) pObj.getString("syncKey") else null
                 )
             )
         }
