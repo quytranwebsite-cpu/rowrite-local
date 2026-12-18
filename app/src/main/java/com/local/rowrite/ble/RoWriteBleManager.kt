@@ -134,6 +134,15 @@ class RoWriteBleManager(context: Context) {
     private var smallPacketCount = 0
     private var bigPacketCount = 0
 
+    init {
+        val ver = try {
+            appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
+        } catch (e: Throwable) {
+            "?"
+        }
+        log("QUYTM ROWRITE v$ver")
+    }
+
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val dev = result.device ?: return
