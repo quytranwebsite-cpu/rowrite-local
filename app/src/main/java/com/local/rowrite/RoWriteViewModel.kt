@@ -103,12 +103,12 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.value = _uiState.value.copy(statusBanner = "Firmware: ${event.textHint}")
             }
             is RoWriteDeviceEvent.OfflinePageDownloaded -> {
-                val pts = RoWriteProtocol.parseRawPoints10Byte(event.rawBytes)
+                val pts = RoWriteProtocol.parseOfflinePage(event.rawBytes)
                 if (pts.isNotEmpty()) {
                     importOfflinePoints(pts)
                 } else {
                     _uiState.value = _uiState.value.copy(
-                        statusBanner = "Đã tải ${event.rawBytes.size} bytes trang offline #${event.pageIndex}"
+                        statusBanner = "Trang offline #${event.pageIndex}: ${event.rawBytes.size} bytes, chưa giải mã được nét"
                     )
                 }
             }
@@ -193,9 +193,13 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             val nextId = (_uiState.value.pages.maxOfOrNull { it.id } ?: 0) + 1
             val newPage = NotePage(id = nextId, title = "Sync #$nextId", strokes = strokes)
             val updated = _uiState.value.pages + newPage
+            val maxX = pts.maxOf { it.x }.toFloat() + 50f
+            val maxY = pts.maxOf { it.y }.toFloat() + 50f
             _uiState.value = _uiState.value.copy(
                 pages = updated,
                 currentPageIndex = updated.lastIndex,
+                dynamicMaxX = maxOf(_uiState.value.dynamicMaxX, maxX),
+                dynamicMaxY = maxOf(_uiState.value.dynamicMaxY, maxY),
                 statusBanner = "Đã nhập ${strokes.size} nét từ bộ nhớ bảng"
             )
             savePages()

@@ -76,6 +76,7 @@ fun RoWriteScreen(viewModel: RoWriteViewModel) {
     var showDebugSheet by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
     var filterRoWriteOnly by remember { mutableStateOf(false) }
+    var syncIndex by remember { mutableStateOf(0) }
 
     val requiredPermissions = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -410,8 +411,14 @@ fun RoWriteScreen(viewModel: RoWriteViewModel) {
                     OutlinedButton(onClick = { viewModel.bleManager.requestStorageInfo() }) {
                         Text("Bộ nhớ (${uiState.deviceStoragePages ?: "?"})", fontSize = 12.sp)
                     }
-                    OutlinedButton(onClick = { viewModel.bleManager.syncOfflinePage(0) }) {
-                        Text("Sync trang #0", fontSize = 12.sp)
+                    OutlinedButton(onClick = {
+                        viewModel.bleManager.syncOfflinePage(syncIndex)
+                        syncIndex += 1
+                    }) {
+                        Text("Sync trang #$syncIndex", fontSize = 12.sp)
+                    }
+                    OutlinedButton(onClick = { syncIndex = 0 }) {
+                        Text("Về #0", fontSize = 12.sp)
                     }
                     OutlinedButton(onClick = { viewModel.bleManager.requestSecurityState() }) {
                         Text("Security", fontSize = 12.sp)
