@@ -1,29 +1,52 @@
 package com.local.rowrite
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.local.rowrite.ble.BleConnectionState
+import com.local.rowrite.ble.BleForegroundService
 import com.local.rowrite.ble.DeviceInfo
 import com.local.rowrite.ble.RoWriteBleManager
 import com.local.rowrite.ble.RoWriteDeviceEvent
 import com.local.rowrite.ble.RoWriteProtocol
 import com.local.rowrite.ble.ScannedBleDevice
 import com.local.rowrite.ble.SyncState
+import com.local.rowrite.export.BackupHelper
 import com.local.rowrite.export.ExportHelper
+import com.local.rowrite.export.HandwritingRecognizer
+import com.local.rowrite.export.VideoExporter
+import com.local.rowrite.model.DEFAULT_NOTEBOOK
 import com.local.rowrite.model.DrawTool
+import com.local.rowrite.model.InkSettings
 import com.local.rowrite.model.InkStroke
 import com.local.rowrite.model.NotePage
 import com.local.rowrite.model.PageStorage
+import com.local.rowrite.model.PaperBackground
 import com.local.rowrite.model.StrokePoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import java.io.File
 import java.security.MessageDigest
+
+/** 0 = follow system, 1 = light, 2 = dark */
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+data class AppSettings(
+    val autoSync: Boolean = true,
+    val autoWipeAfterSync: Boolean = false,
+    val smoothing: Boolean = true,
+    val pressureGamma: Float = 1f,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val defaultBackground: PaperBackground = PaperBackground.PLAIN
+)
 
 data class RoWriteUiState(
     val pages: List<NotePage> = listOf(NotePage(id = 1, title = "Trang 1")),
@@ -38,14 +61,26 @@ data class RoWriteUiState(
     /** Number of points shown while replaying the current page, null when not replaying. */
     val replayPoints: Int? = null,
     val canUndo: Boolean = false,
-    val canRedo: Boolean = false
+    val canRedo: Boolean = false,
+    /** Indices (in the current page) of strokes selected with the lasso. */
+    val selection: Set<Int> = emptySet(),
+    /** Lasso being drawn, in sensor units (x0, y0, x1, y1, ...). */
+    val lasso: List<Float> = emptyList(),
+    val notebooks: List<String> = listOf(DEFAULT_NOTEBOOK),
+    /** Notebook new pages go into. */
+    val activeNotebook: String = DEFAULT_NOTEBOOK,
+    /** Long task in progress (video, OCR download...), shown as a progress bar. */
+    val busyText: String? = null,
+    val busyProgress: Float? = null,
+    /** Result of the last handwriting recognition, shown in a dialog. */
+    val ocrResult: String? = null
 ) {
     val currentPage: NotePage
         get() = pages.getOrElse(currentPageIndex) { pages.first() }
 }
 
 class RoWriteViewModel(application: Application) : AndroidViewModel(application) {
-    val bleManager = RoWriteBleManager(application)
+    val bleManager = RoWriteBleManager.get(application)
     private val storageFile = File(application.filesDir, "rowrite_pages.json")
     private val prefs = application.getSharedPreferences("rowrite_ui", android.content.Context.MODE_PRIVATE)
 
@@ -59,8 +94,8 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     val deviceInfo: StateFlow<DeviceInfo> = bleManager.deviceInfo
     val syncState: StateFlow<SyncState> = bleManager.syncState
 
-    private val _autoSync = MutableStateFlow(prefs.getBoolean("auto_sync", true))
-    val autoSync: StateFlow<Boolean> = _autoSync.asStateFlow()
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     private val currentStrokeBuffer = mutableListOf<StrokePoint>()
     private var lastPenTime = 0L
@@ -70,12 +105,17 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     // Undo / redo as snapshots of (pageIndex, strokes)
     private val undoStack = ArrayDeque<Pair<Int, List<InkStroke>>>()
     private val redoStack = ArrayDeque<Pair<Int, List<InkStroke>>>()
-    private var eraseGestureSnapshotTaken = false
+    private var gestureSnapshotTaken = false
+
+    // Lasso move
+    private var movingSelection = false
+    private var lastMoveX = 0f
+    private var lastMoveY = 0f
 
     private var replayJob: Job? = null
 
     init {
-        bleManager.autoSyncOnConnect = _autoSync.value
+        applySettings(_settings.value)
         loadSavedPages()
         viewModelScope.launch {
             bleManager.events.collect { event -> handleDeviceEvent(event) }
@@ -90,6 +130,16 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
                     BleConnectionState.READY -> "Đã kết nối • Sẵn sàng viết"
                 }
                 setBanner(banner)
+                // Keep the connection alive with the screen off (foreground service)
+                val ctx = getApplication<Application>()
+                when (st) {
+                    BleConnectionState.READY -> BleForegroundService.start(
+                        ctx,
+                        "Đã kết nối ${bleManager.connectedDeviceName.value ?: "bảng RoWrite"}"
+                    )
+                    BleConnectionState.DISCONNECTED -> BleForegroundService.stop(ctx)
+                    else -> Unit
+                }
             }
         }
         viewModelScope.launch {
@@ -101,6 +151,43 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
 
     private fun setBanner(text: String) {
         _uiState.value = _uiState.value.copy(statusBanner = text)
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    private fun loadSettings(): AppSettings = AppSettings(
+        autoSync = prefs.getBoolean("auto_sync", true),
+        autoWipeAfterSync = prefs.getBoolean("auto_wipe", false),
+        smoothing = prefs.getBoolean("smoothing", true),
+        pressureGamma = prefs.getFloat("pressure_gamma", 1f),
+        themeMode = ThemeMode.entries.getOrElse(prefs.getInt("theme", 0)) { ThemeMode.SYSTEM },
+        defaultBackground = try {
+            PaperBackground.valueOf(prefs.getString("default_bg", "PLAIN") ?: "PLAIN")
+        } catch (e: IllegalArgumentException) {
+            PaperBackground.PLAIN
+        }
+    )
+
+    private fun applySettings(s: AppSettings) {
+        bleManager.autoSyncOnConnect = s.autoSync
+        InkSettings.smoothing = s.smoothing
+        InkSettings.pressureGamma = s.pressureGamma
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val s = transform(_settings.value)
+        _settings.value = s
+        applySettings(s)
+        prefs.edit()
+            .putBoolean("auto_sync", s.autoSync)
+            .putBoolean("auto_wipe", s.autoWipeAfterSync)
+            .putBoolean("smoothing", s.smoothing)
+            .putFloat("pressure_gamma", s.pressureGamma)
+            .putInt("theme", s.themeMode.ordinal)
+            .putString("default_bg", s.defaultBackground.name)
+            .apply()
+        // Force a redraw so smoothing / pressure changes show at once
+        _uiState.value = _uiState.value.copy(pages = _uiState.value.pages.toList())
     }
 
     // ---------------------------------------------------------------- device events
@@ -121,15 +208,25 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             }
             is RoWriteDeviceEvent.VersionInfo -> Unit
             is RoWriteDeviceEvent.OfflinePageDownloaded -> importOfflinePage(event.pageIndex, event.rawBytes)
-            is RoWriteDeviceEvent.SyncFinished -> {
-                setBanner(
-                    if (event.total == 0) "Bảng không có trang nào"
-                    else "Đồng bộ xong: $syncImported trang mới, $syncSkipped trang đã có"
-                )
-                syncImported = 0
-                syncSkipped = 0
-            }
+            is RoWriteDeviceEvent.SyncFinished -> onSyncFinished(event.total, event.failed)
         }
+    }
+
+    private fun onSyncFinished(total: Int, failed: Int) {
+        if (total == 0) {
+            setBanner("Bảng không có trang nào")
+        } else {
+            var text = "Đồng bộ xong: $syncImported trang mới, $syncSkipped trang đã có"
+            if (failed > 0) text += ", $failed trang lỗi"
+            // Optional: free the pad memory, only when every page arrived safely
+            if (_settings.value.autoWipeAfterSync && failed == 0 && syncImported + syncSkipped == total) {
+                bleManager.deleteAllPagesOnDevice()
+                text += " • đã xóa bộ nhớ bảng"
+            }
+            setBanner(text)
+        }
+        syncImported = 0
+        syncSkipped = 0
     }
 
     /**
@@ -216,6 +313,8 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         savePages()
     }
 
+    // ---------------------------------------------------------------- offline sync import
+
     private fun importOfflinePage(pageIndex: Int, raw: ByteArray) {
         val key = sha1(raw)
         if (_uiState.value.pages.any { it.syncKey == key }) {
@@ -239,12 +338,24 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val state = _uiState.value
+
+        // Same page already written in real time? Link it instead of importing a duplicate.
+        val dupIndex = findRealtimeDuplicate(strokes, state.pages)
+        if (dupIndex >= 0) {
+            updatePage(dupIndex) { it.copy(syncKey = key) }
+            syncSkipped++
+            savePages()
+            return
+        }
+
         val nextId = (state.pages.maxOfOrNull { it.id } ?: 0) + 1
         val newPage = NotePage(
             id = nextId,
             title = "Bảng #${pageIndex + 1}",
             strokes = strokes,
-            syncKey = key
+            syncKey = key,
+            notebook = state.activeNotebook,
+            background = _settings.value.defaultBackground
         )
         // Replace an untouched empty first page instead of keeping it around
         val base = if (state.pages.size == 1 && state.pages[0].strokes.isEmpty() && state.pages[0].syncKey == null) {
@@ -256,7 +367,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         // Stay on the page being written; only jump when the current page is empty
         val stay = base.isNotEmpty() && state.currentPage.strokes.isNotEmpty()
         val cur = if (stay) state.currentPageIndex else updated.lastIndex
-        _uiState.value = state.copy(pages = updated, currentPageIndex = cur, activeStroke = null)
+        _uiState.value = state.copy(pages = updated, currentPageIndex = cur, activeStroke = null, selection = emptySet())
         syncImported++
         if (!bleManager.syncState.value.active) {
             setBanner("Đã nhập ${strokes.size} nét từ trang #${pageIndex + 1} của bảng")
@@ -265,41 +376,108 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         savePages()
     }
 
-    // ---------------------------------------------------------------- touch drawing / eraser
+    /**
+     * A page written in real time is usually also stored on the pad. Compare stroke start
+     * points and lengths; when most strokes match an app page, it is the same page.
+     */
+    private fun findRealtimeDuplicate(offline: List<InkStroke>, pages: List<NotePage>): Int {
+        pages.forEachIndexed { idx, page ->
+            if (page.syncKey != null || page.strokes.isEmpty()) return@forEachIndexed
+            val candidates = page.strokes.filter { !it.highlighter && it.points.isNotEmpty() }
+            if (candidates.size < offline.size / 2) return@forEachIndexed
+            var matched = 0
+            for (s in offline) {
+                val f = s.points.first()
+                val hit = candidates.any { c ->
+                    val cf = c.points.first()
+                    val near = kotlin.math.abs(cf.x - f.x) < 80f && kotlin.math.abs(cf.y - f.y) < 80f
+                    val lenOk = kotlin.math.abs(c.points.size - s.points.size) <= maxOf(6, s.points.size / 3)
+                    near && lenOk
+                }
+                if (hit) matched++
+            }
+            if (matched >= offline.size * 0.7f) return idx
+        }
+        return -1
+    }
+
+    // ---------------------------------------------------------------- touch: pen / eraser / lasso
 
     fun onTouchStart(sx: Float, sy: Float) {
         stopReplay()
         val s = _uiState.value
-        if (s.tool == DrawTool.ERASER) {
-            eraseGestureSnapshotTaken = false
-            eraseAt(sx, sy)
-            return
+        when (s.tool) {
+            DrawTool.ERASER -> {
+                gestureSnapshotTaken = false
+                eraseAt(sx, sy)
+            }
+            DrawTool.SELECT -> {
+                val box = selectionBounds()
+                if (box != null && sx in (box[0] - 150f)..(box[2] + 150f) && sy in (box[1] - 150f)..(box[3] + 150f)) {
+                    movingSelection = true
+                    gestureSnapshotTaken = false
+                    lastMoveX = sx
+                    lastMoveY = sy
+                } else {
+                    movingSelection = false
+                    _uiState.value = s.copy(selection = emptySet(), lasso = listOf(sx, sy))
+                }
+            }
+            else -> {
+                currentStrokeBuffer.clear()
+                currentStrokeBuffer.add(StrokePoint(sx, sy, 1000f, System.currentTimeMillis()))
+                _uiState.value = s.copy(
+                    activeStroke = InkStroke(currentStrokeBuffer.toList(), s.penColorArgb, s.penWidth, s.tool == DrawTool.HIGHLIGHTER)
+                )
+            }
         }
-        currentStrokeBuffer.clear()
-        currentStrokeBuffer.add(StrokePoint(sx, sy, 1000f, System.currentTimeMillis()))
-        _uiState.value = s.copy(
-            activeStroke = InkStroke(currentStrokeBuffer.toList(), s.penColorArgb, s.penWidth, s.tool == DrawTool.HIGHLIGHTER)
-        )
     }
 
     fun onTouchMove(sx: Float, sy: Float) {
         val s = _uiState.value
-        if (s.tool == DrawTool.ERASER) {
-            eraseAt(sx, sy)
-            return
+        when (s.tool) {
+            DrawTool.ERASER -> eraseAt(sx, sy)
+            DrawTool.SELECT -> {
+                if (movingSelection) {
+                    val dx = sx - lastMoveX
+                    val dy = sy - lastMoveY
+                    lastMoveX = sx
+                    lastMoveY = sy
+                    transformSelection { p -> p.copy(x = p.x + dx, y = p.y + dy) }
+                } else {
+                    _uiState.value = s.copy(lasso = s.lasso + listOf(sx, sy))
+                }
+            }
+            else -> {
+                currentStrokeBuffer.add(StrokePoint(sx, sy, 1000f, System.currentTimeMillis()))
+                _uiState.value = s.copy(
+                    activeStroke = InkStroke(currentStrokeBuffer.toList(), s.penColorArgb, s.penWidth, s.tool == DrawTool.HIGHLIGHTER)
+                )
+            }
         }
-        currentStrokeBuffer.add(StrokePoint(sx, sy, 1000f, System.currentTimeMillis()))
-        _uiState.value = s.copy(
-            activeStroke = InkStroke(currentStrokeBuffer.toList(), s.penColorArgb, s.penWidth, s.tool == DrawTool.HIGHLIGHTER)
-        )
     }
 
     fun onTouchEnd() {
-        if (_uiState.value.tool == DrawTool.ERASER) {
-            if (eraseGestureSnapshotTaken) savePages()
-            return
+        when (_uiState.value.tool) {
+            DrawTool.ERASER -> if (gestureSnapshotTaken) savePages()
+            DrawTool.SELECT -> {
+                if (movingSelection) {
+                    movingSelection = false
+                    if (gestureSnapshotTaken) savePages()
+                } else {
+                    finishLasso()
+                }
+            }
+            else -> commitActiveStroke("touch")
         }
-        commitActiveStroke("touch")
+    }
+
+    /** A second finger touched the paper: drop the stroke being drawn (zoom gesture). */
+    fun onTouchCancel() {
+        currentStrokeBuffer.clear()
+        movingSelection = false
+        val s = _uiState.value
+        _uiState.value = s.copy(activeStroke = null, lasso = emptyList())
     }
 
     /** Stroke eraser: removes every stroke passing near the touch point (sensor units). */
@@ -311,22 +489,123 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             st.points.none { p -> (p.x - sx) * (p.x - sx) + (p.y - sy) * (p.y - sy) < r2 }
         }
         if (keep.size != page.strokes.size) {
-            if (!eraseGestureSnapshotTaken) {
+            if (!gestureSnapshotTaken) {
                 pushUndo(s.currentPageIndex, page.strokes)
-                eraseGestureSnapshotTaken = true
+                gestureSnapshotTaken = true
             }
             updatePage(s.currentPageIndex) { it.copy(strokes = keep) }
         }
     }
 
+    // ---------------------------------------------------------------- lasso selection
+
+    private fun finishLasso() {
+        val s = _uiState.value
+        val poly = s.lasso
+        if (poly.size < 6) {
+            _uiState.value = s.copy(lasso = emptyList())
+            return
+        }
+        val selected = mutableSetOf<Int>()
+        s.currentPage.strokes.forEachIndexed { i, st ->
+            if (st.points.isEmpty()) return@forEachIndexed
+            val inside = st.points.count { pointInPolygon(it.x, it.y, poly) }
+            if (inside >= st.points.size * 0.6f) selected.add(i)
+        }
+        _uiState.value = s.copy(lasso = emptyList(), selection = selected)
+        setBanner(if (selected.isEmpty()) "Không chọn được nét nào" else "Đã chọn ${selected.size} nét")
+    }
+
+    private fun pointInPolygon(x: Float, y: Float, poly: List<Float>): Boolean {
+        var inside = false
+        val n = poly.size / 2
+        var j = n - 1
+        for (i in 0 until n) {
+            val xi = poly[2 * i]
+            val yi = poly[2 * i + 1]
+            val xj = poly[2 * j]
+            val yj = poly[2 * j + 1]
+            if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / ((yj - yi).takeIf { it != 0f } ?: 0.0001f) + xi) {
+                inside = !inside
+            }
+            j = i
+        }
+        return inside
+    }
+
+    /** [minX, minY, maxX, maxY] of the selected strokes, or null. */
+    fun selectionBounds(): FloatArray? {
+        val s = _uiState.value
+        val pts = s.selection.mapNotNull { s.currentPage.strokes.getOrNull(it) }.flatMap { it.points }
+        if (pts.isEmpty()) return null
+        return floatArrayOf(pts.minOf { it.x }, pts.minOf { it.y }, pts.maxOf { it.x }, pts.maxOf { it.y })
+    }
+
+    private fun transformSelection(f: (StrokePoint) -> StrokePoint) {
+        val s = _uiState.value
+        if (s.selection.isEmpty()) return
+        if (!gestureSnapshotTaken) {
+            pushUndo(s.currentPageIndex, s.currentPage.strokes)
+            gestureSnapshotTaken = true
+        }
+        updatePage(s.currentPageIndex) { page ->
+            page.copy(strokes = page.strokes.mapIndexed { i, st ->
+                if (i in s.selection) st.copy(points = st.points.map(f)) else st
+            })
+        }
+    }
+
+    fun scaleSelection(factor: Float) {
+        val box = selectionBounds() ?: return
+        val cx = (box[0] + box[2]) / 2f
+        val cy = (box[1] + box[3]) / 2f
+        gestureSnapshotTaken = false
+        transformSelection { p -> p.copy(x = cx + (p.x - cx) * factor, y = cy + (p.y - cy) * factor) }
+        savePages()
+    }
+
+    fun recolorSelection(argb: Long) {
+        val s = _uiState.value
+        if (s.selection.isEmpty()) return
+        pushUndo(s.currentPageIndex, s.currentPage.strokes)
+        updatePage(s.currentPageIndex) { page ->
+            page.copy(strokes = page.strokes.mapIndexed { i, st -> if (i in s.selection) st.copy(colorArgb = argb) else st })
+        }
+        savePages()
+    }
+
+    fun deleteSelection() {
+        val s = _uiState.value
+        if (s.selection.isEmpty()) return
+        pushUndo(s.currentPageIndex, s.currentPage.strokes)
+        updatePage(s.currentPageIndex) { page ->
+            page.copy(strokes = page.strokes.filterIndexed { i, _ -> i !in s.selection })
+        }
+        _uiState.value = _uiState.value.copy(selection = emptySet())
+        savePages()
+    }
+
+    fun clearSelection() {
+        _uiState.value = _uiState.value.copy(selection = emptySet(), lasso = emptyList())
+    }
+
     // ---------------------------------------------------------------- tools
 
     fun setTool(tool: DrawTool) {
-        _uiState.value = _uiState.value.copy(tool = tool)
+        _uiState.value = _uiState.value.copy(
+            tool = tool,
+            selection = if (tool == DrawTool.SELECT) _uiState.value.selection else emptySet(),
+            lasso = emptyList()
+        )
     }
 
     fun setPenColor(argb: Long) {
         val s = _uiState.value
+        if (s.tool == DrawTool.SELECT && s.selection.isNotEmpty()) {
+            recolorSelection(argb)
+            _uiState.value = _uiState.value.copy(penColorArgb = argb)
+            return
+        }
         _uiState.value = s.copy(penColorArgb = argb, tool = if (s.tool == DrawTool.ERASER) DrawTool.PEN else s.tool)
     }
 
@@ -336,12 +615,6 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
 
     fun togglePressure() {
         _uiState.value = _uiState.value.copy(usePressure = !_uiState.value.usePressure)
-    }
-
-    fun setAutoSync(enabled: Boolean) {
-        _autoSync.value = enabled
-        bleManager.autoSyncOnConnect = enabled
-        prefs.edit().putBoolean("auto_sync", enabled).apply()
     }
 
     // ---------------------------------------------------------------- undo / redo
@@ -373,7 +646,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         }
         redoStack.addLast(idx to pages[idx].strokes)
         updatePage(idx) { it.copy(strokes = entry.second) }
-        _uiState.value = _uiState.value.copy(currentPageIndex = idx)
+        _uiState.value = _uiState.value.copy(currentPageIndex = idx, selection = emptySet())
         refreshHistoryFlags()
         savePages()
     }
@@ -388,7 +661,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         }
         undoStack.addLast(idx to pages[idx].strokes)
         updatePage(idx) { it.copy(strokes = entry.second) }
-        _uiState.value = _uiState.value.copy(currentPageIndex = idx)
+        _uiState.value = _uiState.value.copy(currentPageIndex = idx, selection = emptySet())
         refreshHistoryFlags()
         savePages()
     }
@@ -424,12 +697,12 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // ---------------------------------------------------------------- pages
+    // ---------------------------------------------------------------- pages & notebooks
 
     private fun updatePage(index: Int, transform: (NotePage) -> NotePage) {
         val pages = _uiState.value.pages.toMutableList()
         if (index !in pages.indices) return
-        pages[index] = transform(pages[index])
+        pages[index] = transform(pages[index]).copy(updatedAt = System.currentTimeMillis())
         _uiState.value = _uiState.value.copy(pages = pages)
     }
 
@@ -439,7 +712,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         if (s.currentPage.strokes.isEmpty()) return
         pushUndo(s.currentPageIndex, s.currentPage.strokes)
         updatePage(s.currentPageIndex) { it.copy(strokes = emptyList()) }
-        _uiState.value = _uiState.value.copy(activeStroke = null)
+        _uiState.value = _uiState.value.copy(activeStroke = null, selection = emptySet())
         savePages()
     }
 
@@ -447,7 +720,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         if (index in _uiState.value.pages.indices) {
             stopReplay()
             commitActiveStroke("switch page")
-            _uiState.value = _uiState.value.copy(currentPageIndex = index, activeStroke = null)
+            _uiState.value = _uiState.value.copy(currentPageIndex = index, activeStroke = null, selection = emptySet(), lasso = emptyList())
         }
     }
 
@@ -459,8 +732,13 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         stopReplay()
         val state = _uiState.value
         val nextId = (state.pages.maxOfOrNull { it.id } ?: 0) + 1
-        val updated = state.pages + NotePage(id = nextId, title = "Trang $nextId")
-        _uiState.value = state.copy(pages = updated, currentPageIndex = updated.lastIndex, activeStroke = null)
+        val updated = state.pages + NotePage(
+            id = nextId,
+            title = "Trang $nextId",
+            notebook = state.activeNotebook,
+            background = _settings.value.defaultBackground
+        )
+        _uiState.value = state.copy(pages = updated, currentPageIndex = updated.lastIndex, activeStroke = null, selection = emptySet())
         currentStrokeBuffer.clear()
         savePages()
     }
@@ -477,20 +755,88 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         savePages()
     }
 
+    fun setPageBackground(index: Int, bg: PaperBackground) {
+        updatePage(index) { it.copy(background = bg) }
+        savePages()
+    }
+
     fun deletePage(index: Int) {
         stopReplay()
         val s = _uiState.value
         if (index !in s.pages.indices) return
         val remaining = s.pages.filterIndexed { i, _ -> i != index }
-        val pages = remaining.ifEmpty { listOf(NotePage(id = 1, title = "Trang 1")) }
+        val pages = remaining.ifEmpty { listOf(NotePage(id = 1, title = "Trang 1", notebook = s.activeNotebook)) }
         val cur = when {
             s.currentPageIndex > index -> s.currentPageIndex - 1
             s.currentPageIndex == index -> (index - 1).coerceAtLeast(0)
             else -> s.currentPageIndex
         }.coerceIn(0, pages.lastIndex)
-        _uiState.value = s.copy(pages = pages, currentPageIndex = cur, activeStroke = null)
+        _uiState.value = s.copy(pages = pages, currentPageIndex = cur, activeStroke = null, selection = emptySet())
         clearHistory()
         savePages()
+    }
+
+    fun setActiveNotebook(name: String) {
+        _uiState.value = _uiState.value.copy(activeNotebook = name)
+        prefs.edit().putString("active_notebook", name).apply()
+    }
+
+    fun addNotebook(name: String): Boolean {
+        val n = name.trim()
+        if (n.isEmpty() || n in _uiState.value.notebooks) return false
+        _uiState.value = _uiState.value.copy(notebooks = _uiState.value.notebooks + n)
+        saveNotebooks()
+        return true
+    }
+
+    fun renameNotebook(old: String, new: String): Boolean {
+        val n = new.trim()
+        val s = _uiState.value
+        if (n.isEmpty() || n in s.notebooks || old !in s.notebooks) return false
+        _uiState.value = s.copy(
+            notebooks = s.notebooks.map { if (it == old) n else it },
+            pages = s.pages.map { if (it.notebook == old) it.copy(notebook = n) else it },
+            activeNotebook = if (s.activeNotebook == old) n else s.activeNotebook
+        )
+        saveNotebooks()
+        savePages()
+        return true
+    }
+
+    /** Deletes a notebook; its pages move to the default notebook (nothing is lost). */
+    fun deleteNotebook(name: String) {
+        if (name == DEFAULT_NOTEBOOK) return
+        val s = _uiState.value
+        _uiState.value = s.copy(
+            notebooks = s.notebooks.filter { it != name },
+            pages = s.pages.map { if (it.notebook == name) it.copy(notebook = DEFAULT_NOTEBOOK) else it },
+            activeNotebook = if (s.activeNotebook == name) DEFAULT_NOTEBOOK else s.activeNotebook
+        )
+        saveNotebooks()
+        savePages()
+    }
+
+    fun movePageToNotebook(index: Int, notebook: String) {
+        updatePage(index) { it.copy(notebook = notebook) }
+        savePages()
+    }
+
+    private fun saveNotebooks() {
+        prefs.edit().putString("notebooks", JSONArray(_uiState.value.notebooks).toString()).apply()
+    }
+
+    private fun loadNotebooks(pages: List<NotePage>): List<String> {
+        val list = mutableListOf(DEFAULT_NOTEBOOK)
+        try {
+            val arr = JSONArray(prefs.getString("notebooks", "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val n = arr.getString(i)
+                if (n !in list) list.add(n)
+            }
+        } catch (e: Throwable) {
+        }
+        pages.map { it.notebook }.distinct().forEach { if (it !in list) list.add(it) }
+        return list
     }
 
     // ---------------------------------------------------------------- export
@@ -522,6 +868,121 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         return "Đã lưu PDF (${pages.size} trang) vào Documents/QUYTM_ROWRITE"
     }
 
+    fun exportVideo() {
+        val s = _uiState.value
+        if (s.busyText != null) return
+        val page = s.currentPage
+        if (page.strokes.isEmpty()) {
+            setBanner("Trang trống, không có gì để quay")
+            return
+        }
+        _uiState.value = s.copy(busyText = "Đang tạo video...", busyProgress = 0f)
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val uri = withContext(Dispatchers.Default) {
+                VideoExporter.export(ctx, page, s.usePressure) { p ->
+                    _uiState.value = _uiState.value.copy(busyProgress = p)
+                }
+            }
+            _uiState.value = _uiState.value.copy(busyText = null, busyProgress = null)
+            if (uri == null) {
+                setBanner("Lỗi tạo video")
+            } else {
+                setBanner("Đã lưu video vào Movies/QUYTM_ROWRITE")
+                ExportHelper.shareFile(ctx, uri, "video/mp4")
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- backup / restore
+
+    fun exportBackup(): String {
+        val s = _uiState.value
+        val uri = BackupHelper.export(getApplication<Application>(), s.pages, s.notebooks)
+            ?: return "Lỗi tạo bản sao lưu"
+        ExportHelper.shareFile(getApplication<Application>(), uri, "application/zip")
+        return "Đã lưu bản sao lưu (${s.pages.size} trang) vào Download/QUYTM_ROWRITE"
+    }
+
+    /** Merges a backup: pages already present (same sync key or same creation time + title) are skipped. */
+    fun importBackup(uri: Uri) {
+        viewModelScope.launch {
+            val ctx = getApplication<Application>()
+            val backup = try {
+                withContext(Dispatchers.IO) { BackupHelper.read(ctx, uri) }
+            } catch (e: Throwable) {
+                setBanner("Không đọc được bản sao lưu: ${e.message}")
+                return@launch
+            }
+            val s = _uiState.value
+            var nextId = (s.pages.maxOfOrNull { it.id } ?: 0) + 1
+            val existing = s.pages
+            val added = mutableListOf<NotePage>()
+            for (p in backup.pages) {
+                val dup = existing.any { e ->
+                    (p.syncKey != null && e.syncKey == p.syncKey) ||
+                        (e.createdAt == p.createdAt && e.title == p.title && e.strokes.size == p.strokes.size)
+                }
+                if (dup) continue
+                added.add(p.copy(id = nextId++))
+            }
+            val base = if (existing.size == 1 && existing[0].strokes.isEmpty() && existing[0].syncKey == null) emptyList() else existing
+            val pages = base + added
+            val notebooks = (s.notebooks + backup.notebooks + added.map { it.notebook }).distinct()
+            _uiState.value = s.copy(
+                pages = pages.ifEmpty { existing },
+                notebooks = notebooks,
+                currentPageIndex = if (base.isEmpty() && added.isNotEmpty()) 0 else s.currentPageIndex.coerceAtMost(pages.lastIndex.coerceAtLeast(0)),
+                selection = emptySet()
+            )
+            clearHistory()
+            saveNotebooks()
+            savePages()
+            setBanner("Khôi phục xong: ${added.size} trang mới, ${backup.pages.size - added.size} trang đã có")
+        }
+    }
+
+    // ---------------------------------------------------------------- handwriting recognition
+
+    fun recognizeCurrentPage() {
+        val s = _uiState.value
+        if (s.busyText != null) return
+        val page = s.currentPage
+        val index = s.currentPageIndex
+        if (page.strokes.isEmpty()) {
+            setBanner("Trang trống, không có chữ để nhận dạng")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                if (!HandwritingRecognizer.isModelDownloaded()) {
+                    _uiState.value = _uiState.value.copy(busyText = "Đang tải gói nhận dạng tiếng Việt (một lần, ~20 MB)...", busyProgress = null)
+                    HandwritingRecognizer.downloadModel()
+                }
+                _uiState.value = _uiState.value.copy(busyText = "Đang nhận dạng chữ viết...", busyProgress = null)
+                val text = HandwritingRecognizer.recognizePage(page.strokes)
+                updatePage(index) { it.copy(ocrText = text) }
+                savePages()
+                _uiState.value = _uiState.value.copy(
+                    busyText = null,
+                    ocrResult = text.ifEmpty { "(Không nhận dạng được chữ nào)" }
+                )
+            } catch (e: Throwable) {
+                _uiState.value = _uiState.value.copy(busyText = null, busyProgress = null)
+                setBanner("Nhận dạng lỗi: ${e.message ?: "cần kết nối mạng cho lần tải gói đầu tiên"}")
+            }
+        }
+    }
+
+    fun showSavedOcr() {
+        val text = _uiState.value.currentPage.ocrText ?: return
+        _uiState.value = _uiState.value.copy(ocrResult = text)
+    }
+
+    fun dismissOcr() {
+        _uiState.value = _uiState.value.copy(ocrResult = null)
+    }
+
     // ---------------------------------------------------------------- persistence
 
     private fun savePages() {
@@ -533,19 +994,27 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun loadSavedPages() {
-        if (!storageFile.exists()) return
-        try {
-            val loaded = PageStorage.fromJson(storageFile.readText())
-            if (loaded.isNotEmpty()) {
-                _uiState.value = _uiState.value.copy(pages = loaded, currentPageIndex = loaded.lastIndex)
-            }
-        } catch (e: Throwable) {
-            // Keep a backup of the unreadable file instead of losing it on the next save
+        var pages = _uiState.value.pages
+        if (storageFile.exists()) {
             try {
-                storageFile.copyTo(File(storageFile.parentFile, "rowrite_pages_broken.json"), overwrite = true)
-            } catch (e2: Throwable) {
+                val loaded = PageStorage.fromJson(storageFile.readText())
+                if (loaded.isNotEmpty()) pages = loaded
+            } catch (e: Throwable) {
+                // Keep a backup of the unreadable file instead of losing it on the next save
+                try {
+                    storageFile.copyTo(File(storageFile.parentFile, "rowrite_pages_broken.json"), overwrite = true)
+                } catch (e2: Throwable) {
+                }
             }
         }
+        val notebooks = loadNotebooks(pages)
+        val active = prefs.getString("active_notebook", DEFAULT_NOTEBOOK)?.takeIf { it in notebooks } ?: DEFAULT_NOTEBOOK
+        _uiState.value = _uiState.value.copy(
+            pages = pages,
+            currentPageIndex = pages.lastIndex,
+            notebooks = notebooks,
+            activeNotebook = active
+        )
     }
 
     private fun sha1(bytes: ByteArray): String =
@@ -554,5 +1023,6 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         super.onCleared()
         bleManager.disconnect()
+        BleForegroundService.stop(getApplication<Application>())
     }
 }
