@@ -257,6 +257,23 @@ object ExportHelper {
         }
     }
 
+    fun shareFiles(context: Context, uris: List<Uri>, mimeType: String) {
+        if (uris.isEmpty()) return
+        if (uris.size == 1) {
+            shareFile(context, uris[0], mimeType)
+            return
+        }
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = mimeType
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Chia sẻ ghi chú").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooser)
+    }
+
     fun shareFile(context: Context, uri: Uri, mimeType: String) {
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = mimeType
