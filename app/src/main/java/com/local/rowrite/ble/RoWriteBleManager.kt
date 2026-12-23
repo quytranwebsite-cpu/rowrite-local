@@ -48,7 +48,7 @@ sealed interface RoWriteDeviceEvent {
     data class WorkModeChanged(val mode: Int) : RoWriteDeviceEvent
     data class VersionInfo(val rawHex: String, val textHint: String) : RoWriteDeviceEvent
     data class OfflinePageDownloaded(val pageIndex: Int, val rawBytes: ByteArray) : RoWriteDeviceEvent
-    data class SyncFinished(val total: Int) : RoWriteDeviceEvent
+    data class SyncFinished(val total: Int, val failed: Int = 0) : RoWriteDeviceEvent
 }
 
 data class DeviceInfo(
@@ -111,7 +111,18 @@ private class PacketAssembler {
 }
 
 @SuppressLint("MissingPermission")
-class RoWriteBleManager(context: Context) {
+class RoWriteBleManager private constructor(context: Context) {
+    companion object {
+        @Volatile
+        private var instance: RoWriteBleManager? = null
+
+        /** One manager per process, shared by the UI and the foreground service. */
+        fun get(context: Context): RoWriteBleManager =
+            instance ?: synchronized(this) {
+                instance ?: RoWriteBleManager(context.applicationContext).also { instance = it }
+            }
+    }
+
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bluetoothManager =
@@ -153,6 +164,7 @@ class RoWriteBleManager(context: Context) {
     private var syncTotal = 0
     private var syncSeq = 0
     private var autoSyncPending = false
+    private var syncFailed = 0
 
     private var scanner: BluetoothLeScanner? = null
     private var gatt: BluetoothGatt? = null
@@ -435,6 +447,8 @@ class RoWriteBleManager(context: Context) {
         if (verboseLog) dumpHex("PAGE#$pageIdx", strokeData)
         if (status == 0) {
             _events.tryEmit(RoWriteDeviceEvent.OfflinePageDownloaded(pageIdx, strokeData))
+        } else {
+            syncFailed++
         }
         continueSync()
     }
@@ -455,6 +469,7 @@ class RoWriteBleManager(context: Context) {
         syncQueue.clear()
         for (i in 0 until count) syncQueue.add(i)
         syncTotal = count
+        syncFailed = 0
         log("Bắt đầu đồng bộ $count trang từ bảng...")
         setFilesSyncMode()
         requestNextSyncPage()
@@ -463,6 +478,7 @@ class RoWriteBleManager(context: Context) {
     fun cancelSync() {
         if (!_syncState.value.active) return
         syncQueue.clear()
+        syncFailed++
         sendCommand(RoWriteProtocol.CMD_CANCEL_NOTE_SYNC)
         finishSync()
     }
@@ -482,6 +498,7 @@ class RoWriteBleManager(context: Context) {
         mainHandler.postDelayed({
             if (_syncState.value.active && syncSeq == mySeq) {
                 log("Hết thời gian chờ trang #$idx, bỏ qua")
+                syncFailed++
                 requestNextSyncPage()
             }
         }, 20_000L)
@@ -502,7 +519,7 @@ class RoWriteBleManager(context: Context) {
         _syncState.value = SyncState()
         setRealTimeMode()
         log("Đồng bộ xong $total trang")
-        _events.tryEmit(RoWriteDeviceEvent.SyncFinished(total))
+        _events.tryEmit(RoWriteDeviceEvent.SyncFinished(total, syncFailed))
     }
 
     private fun dumpHex(tag: String, bytes: ByteArray) {
