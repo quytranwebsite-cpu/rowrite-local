@@ -13,8 +13,10 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import com.local.rowrite.model.InkSettings
 import com.local.rowrite.model.InkStroke
 import com.local.rowrite.model.NotePage
+import com.local.rowrite.model.PaperBackground
 import com.local.rowrite.model.PaperSpec
 import java.io.File
 import java.text.SimpleDateFormat
@@ -23,9 +25,20 @@ import java.util.Locale
 
 object ExportHelper {
 
-    /** Draws one page onto an Android canvas of size w x h (white background). */
-    fun drawPage(canvas: Canvas, page: NotePage, w: Float, h: Float, usePressure: Boolean) {
+    /** Spacing of the paper pattern, in sensor units. */
+    const val PATTERN_SPACING = 560f
+
+    /** Draws one page onto an Android canvas of size w x h (white paper + pattern + ink). */
+    fun drawPage(
+        canvas: Canvas,
+        page: NotePage,
+        w: Float,
+        h: Float,
+        usePressure: Boolean,
+        maxPoints: Int = Int.MAX_VALUE
+    ) {
         canvas.drawColor(Color.WHITE)
+        drawBackground(canvas, page.background, w, h)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
@@ -34,8 +47,56 @@ object ExportHelper {
         val scaleX = w / PaperSpec.SENSOR_WIDTH
         val scaleY = h / PaperSpec.SENSOR_HEIGHT
         val widthScale = w / 1080f * 2f
+        var remaining = maxPoints
         for (stroke in page.strokes) {
-            drawStroke(canvas, paint, stroke, scaleX, scaleY, widthScale, usePressure)
+            if (remaining <= 0) break
+            drawStroke(canvas, paint, stroke, scaleX, scaleY, widthScale, usePressure, remaining)
+            remaining -= stroke.points.size
+        }
+    }
+
+    fun drawBackground(canvas: Canvas, bg: PaperBackground, w: Float, h: Float) {
+        if (bg == PaperBackground.PLAIN) return
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFFCBD5E1.toInt()
+            strokeWidth = (w / 1080f).coerceAtLeast(0.6f)
+            style = Paint.Style.STROKE
+        }
+        val step = PATTERN_SPACING * w / PaperSpec.SENSOR_WIDTH
+        when (bg) {
+            PaperBackground.LINED -> {
+                var y = step * 2
+                while (y < h) {
+                    canvas.drawLine(0f, y, w, y, paint)
+                    y += step
+                }
+            }
+            PaperBackground.GRID -> {
+                var x = step
+                while (x < w) {
+                    canvas.drawLine(x, 0f, x, h, paint)
+                    x += step
+                }
+                var y = step
+                while (y < h) {
+                    canvas.drawLine(0f, y, w, y, paint)
+                    y += step
+                }
+            }
+            PaperBackground.DOTS -> {
+                paint.style = Paint.Style.FILL
+                val r = (w / 1080f * 2.2f).coerceAtLeast(0.8f)
+                var y = step
+                while (y < h) {
+                    var x = step
+                    while (x < w) {
+                        canvas.drawCircle(x, y, r, paint)
+                        x += step
+                    }
+                    y += step
+                }
+            }
+            PaperBackground.PLAIN -> Unit
         }
     }
 
@@ -46,31 +107,52 @@ object ExportHelper {
         scaleX: Float,
         scaleY: Float,
         widthScale: Float,
-        usePressure: Boolean
+        usePressure: Boolean,
+        maxPoints: Int
     ) {
         val pts = stroke.points
-        if (pts.isEmpty()) return
+        if (pts.isEmpty() || maxPoints <= 0) return
+        val n = minOf(pts.size, maxPoints)
         val argb = stroke.colorArgb.toInt()
         paint.color = if (stroke.highlighter) (argb and 0x00FFFFFF) or 0x60000000 else argb
-        if (pts.size == 1) {
+        if (n == 1) {
             val p = pts[0]
             paint.strokeWidth = strokeWidth(stroke, p.pressure, usePressure) * widthScale
             canvas.drawPoint(p.x * scaleX, p.y * scaleY, paint)
             return
         }
+        val path = android.graphics.Path()
         if (stroke.highlighter) {
-            val path = android.graphics.Path()
+            // One path so overlapping segments don't darken the highlighter
             path.moveTo(pts[0].x * scaleX, pts[0].y * scaleY)
-            for (i in 1 until pts.size) path.lineTo(pts[i].x * scaleX, pts[i].y * scaleY)
+            for (i in 1 until n) path.lineTo(pts[i].x * scaleX, pts[i].y * scaleY)
             paint.strokeWidth = strokeWidth(stroke, 0f, false) * widthScale
             canvas.drawPath(path, paint)
             return
         }
-        for (i in 1 until pts.size) {
-            val a = pts[i - 1]
-            val b = pts[i]
-            paint.strokeWidth = strokeWidth(stroke, (a.pressure + b.pressure) * 0.5f, usePressure) * widthScale
-            canvas.drawLine(a.x * scaleX, a.y * scaleY, b.x * scaleX, b.y * scaleY, paint)
+        if (!InkSettings.smoothing || n < 3) {
+            for (i in 1 until n) {
+                val a = pts[i - 1]
+                val b = pts[i]
+                paint.strokeWidth = strokeWidth(stroke, (a.pressure + b.pressure) * 0.5f, usePressure) * widthScale
+                canvas.drawLine(a.x * scaleX, a.y * scaleY, b.x * scaleX, b.y * scaleY, paint)
+            }
+            return
+        }
+        // Quadratic curves through the mid-points: smooth ink with per-segment pressure width
+        for (i in 1 until n - 1) {
+            val prev = pts[i - 1]
+            val cur = pts[i]
+            val next = pts[i + 1]
+            val sx = if (i == 1) prev.x else (prev.x + cur.x) * 0.5f
+            val sy = if (i == 1) prev.y else (prev.y + cur.y) * 0.5f
+            val ex = if (i == n - 2) next.x else (cur.x + next.x) * 0.5f
+            val ey = if (i == n - 2) next.y else (cur.y + next.y) * 0.5f
+            path.reset()
+            path.moveTo(sx * scaleX, sy * scaleY)
+            path.quadTo(cur.x * scaleX, cur.y * scaleY, ex * scaleX, ey * scaleY)
+            paint.strokeWidth = strokeWidth(stroke, cur.pressure, usePressure) * widthScale
+            canvas.drawPath(path, paint)
         }
     }
 
@@ -139,7 +221,7 @@ object ExportHelper {
         return saveBytes(context, filename, "image/svg+xml", Environment.DIRECTORY_DOCUMENTS) { it.write(bytes) }
     }
 
-    private fun saveBytes(
+    fun saveBytes(
         context: Context,
         filename: String,
         mime: String,
@@ -153,10 +235,11 @@ object ExportHelper {
                     put(MediaStore.MediaColumns.MIME_TYPE, mime)
                     put(MediaStore.MediaColumns.RELATIVE_PATH, "$publicDir/QUYTM_ROWRITE")
                 }
-                val collection = if (publicDir == Environment.DIRECTORY_PICTURES) {
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                } else {
-                    MediaStore.Files.getContentUri("external")
+                val collection = when (publicDir) {
+                    Environment.DIRECTORY_PICTURES -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    Environment.DIRECTORY_MOVIES -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    Environment.DIRECTORY_DOWNLOADS -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                    else -> MediaStore.Files.getContentUri("external")
                 }
                 val uri = context.contentResolver.insert(collection, values)
                 if (uri != null) {
@@ -190,12 +273,14 @@ object ExportHelper {
     fun strokeWidth(stroke: InkStroke, pressure: Float, usePressure: Boolean): Float {
         if (stroke.highlighter) return stroke.baseWidth * 4f
         if (!usePressure) return stroke.baseWidth
-        val normalized = (pressure / (PaperSpec.MAX_PRESSURE / 2f)).coerceIn(0.15f, 2f)
+        val linear = (pressure / PaperSpec.MAX_PRESSURE).coerceIn(0.02f, 1f)
+        val curved = Math.pow(linear.toDouble(), InkSettings.pressureGamma.toDouble()).toFloat()
+        val normalized = (curved * 2f).coerceIn(0.15f, 2f)
         return (stroke.baseWidth * (0.35f + normalized * 0.65f)).coerceIn(0.8f, 24f)
     }
 
-    private fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    fun stamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
-    private fun safeName(s: String): String =
+    fun safeName(s: String): String =
         s.replace(Regex("[^A-Za-z0-9_-]"), "_").take(30).ifEmpty { "note" }
 }
