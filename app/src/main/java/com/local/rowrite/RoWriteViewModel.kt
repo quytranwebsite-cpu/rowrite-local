@@ -27,7 +27,10 @@ import com.local.rowrite.model.StrokePoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -45,7 +48,21 @@ data class AppSettings(
     val smoothing: Boolean = true,
     val pressureGamma: Float = 1f,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
-    val defaultBackground: PaperBackground = PaperBackground.PLAIN
+    val defaultBackground: PaperBackground = PaperBackground.PLAIN,
+    val fingerDraw: Boolean = true,
+    val dynamicColor: Boolean = true,
+    val toolbar: List<String> = DEFAULT_TOOLBAR,
+    val onboarded: Boolean = false
+)
+
+// Items of the drawing toolbar, in the order shown. Items not in the list are hidden.
+val DEFAULT_TOOLBAR = listOf("PEN", "HIGHLIGHTER", "ERASER", "SELECT", "UNDO", "REDO")
+
+// One pop-up message (snackbar), optionally with an action such as "Hoàn tác"
+data class UiMessage(
+    val text: String,
+    val actionLabel: String? = null,
+    val action: (() -> Unit)? = null
 )
 
 data class RoWriteUiState(
@@ -97,6 +114,22 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
+    private val _messages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 16)
+    val messages: SharedFlow<UiMessage> = _messages.asSharedFlow()
+
+    // Changes when the pen starts a stroke on the pad (the UI jumps to the editor)
+    private val _penActivity = MutableStateFlow(0L)
+    val penActivity: StateFlow<Long> = _penActivity.asStateFlow()
+
+    // Changes when pad button 1 or 2 is pressed (the UI gives haptic feedback)
+    private val _padPulse = MutableStateFlow(0)
+    val padPulse: StateFlow<Int> = _padPulse.asStateFlow()
+
+    private var lowBatteryWarned = false
+
+    // State before the last destructive action (delete page / notebook), for "Hoàn tác"
+    private var destructiveSnapshot: Triple<List<NotePage>, List<String>, Int>? = null
+
     private val currentStrokeBuffer = mutableListOf<StrokePoint>()
     private var lastPenTime = 0L
     private var syncImported = 0
@@ -117,6 +150,10 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     init {
         applySettings(_settings.value)
         loadSavedPages()
+        _uiState.value = _uiState.value.copy(
+            penColorArgb = prefs.getLong("pen_color", 0xFF111827),
+            penWidth = prefs.getFloat("pen_width", 4f)
+        )
         viewModelScope.launch {
             bleManager.events.collect { event -> handleDeviceEvent(event) }
         }
@@ -129,7 +166,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
                     BleConnectionState.DISCOVERING_SERVICES -> "Đang đọc dịch vụ BLE..."
                     BleConnectionState.READY -> "Đã kết nối • Sẵn sàng viết"
                 }
-                setBanner(banner)
+                setStatus(banner)
                 // Keep the connection alive with the screen off (foreground service)
                 val ctx = getApplication<Application>()
                 when (st) {
@@ -144,14 +181,23 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         }
         viewModelScope.launch {
             bleManager.syncState.collect { s ->
-                if (s.active) setBanner("Đang đồng bộ trang ${s.current}/${s.total}...")
+                if (s.active) setStatus("Đang đồng bộ trang ${s.current}/${s.total}...")
             }
         }
     }
 
-    private fun setBanner(text: String) {
+    // Status line only, no pop-up
+    private fun setStatus(text: String) {
         _uiState.value = _uiState.value.copy(statusBanner = text)
     }
+
+    // Status line and a snackbar message
+    private fun setBanner(text: String, actionLabel: String? = null, action: (() -> Unit)? = null) {
+        setStatus(text)
+        _messages.tryEmit(UiMessage(text, actionLabel, action))
+    }
+
+    fun finishOnboarding() = updateSettings { it.copy(onboarded = true) }
 
     // ---------------------------------------------------------------- settings
 
@@ -165,7 +211,12 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             PaperBackground.valueOf(prefs.getString("default_bg", "PLAIN") ?: "PLAIN")
         } catch (e: IllegalArgumentException) {
             PaperBackground.PLAIN
-        }
+        },
+        fingerDraw = prefs.getBoolean("finger_draw", true),
+        dynamicColor = prefs.getBoolean("dynamic_color", true),
+        toolbar = (prefs.getString("toolbar", null) ?: DEFAULT_TOOLBAR.joinToString(","))
+            .split(",").filter { it in DEFAULT_TOOLBAR }.distinct(),
+        onboarded = prefs.getBoolean("onboarded", false)
     )
 
     private fun applySettings(s: AppSettings) {
@@ -185,6 +236,10 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             .putFloat("pressure_gamma", s.pressureGamma)
             .putInt("theme", s.themeMode.ordinal)
             .putString("default_bg", s.defaultBackground.name)
+            .putBoolean("finger_draw", s.fingerDraw)
+            .putBoolean("dynamic_color", s.dynamicColor)
+            .putString("toolbar", s.toolbar.joinToString(","))
+            .putBoolean("onboarded", s.onboarded)
             .apply()
         // Force a redraw so smoothing / pressure changes show at once
         _uiState.value = _uiState.value.copy(pages = _uiState.value.pages.toList())
@@ -196,14 +251,19 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         when (event) {
             is RoWriteDeviceEvent.PointsReceived -> event.points.forEach { consumeBlePoint(it) }
             is RoWriteDeviceEvent.BatteryUpdate -> {
-                if (event.percent <= 15) setBanner("Pin bảng yếu: ${event.percent}%")
+                if (event.percent <= 15 && !lowBatteryWarned) {
+                    lowBatteryWarned = true
+                    setBanner("Pin bảng yếu: ${event.percent}%. Hãy sạc bảng sớm.")
+                } else if (event.percent > 20) {
+                    lowBatteryWarned = false
+                }
             }
             is RoWriteDeviceEvent.StorageUpdate -> Unit
             is RoWriteDeviceEvent.HardwareButton -> handlePadEvent(event.eventCode, event.label)
             is RoWriteDeviceEvent.WorkModeChanged -> {
                 if (!bleManager.syncState.value.active) {
                     val label = if (event.mode == 0) "Sẵn sàng viết (real-time)" else "Chế độ đồng bộ trang"
-                    setBanner("Đã kết nối • $label")
+                    setStatus("Đã kết nối • $label")
                 }
             }
             is RoWriteDeviceEvent.VersionInfo -> Unit
@@ -223,7 +283,11 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
                 bleManager.deleteAllPagesOnDevice()
                 text += " • đã xóa bộ nhớ bảng"
             }
-            setBanner(text)
+            if (failed > 0) {
+                setBanner(text, "Thử lại") { bleManager.syncAllPages() }
+            } else {
+                setBanner(text)
+            }
         }
         syncImported = 0
         syncSkipped = 0
@@ -239,6 +303,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     private fun handlePadEvent(code: Int, label: String) {
         when (code) {
             RoWriteProtocol.EVENT_BUTTON_1_TAP -> {
+                _padPulse.value = _padPulse.value + 1
                 if (bleManager.syncState.value.active) {
                     setBanner("Đang đồng bộ, vui lòng chờ...")
                 } else {
@@ -248,6 +313,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             RoWriteProtocol.EVENT_BUTTON_2_TAP -> {
+                _padPulse.value = _padPulse.value + 1
                 commitActiveStroke("pad button 2")
                 if (_uiState.value.currentPage.strokes.isEmpty()) {
                     setBanner("Nút 2: đã ở trang mới")
@@ -279,6 +345,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         lastPenTime = pt.time
         val state = _uiState.value
         if (pt.pressure > 0) {
+            if (currentStrokeBuffer.isEmpty()) _penActivity.value = System.currentTimeMillis()
             currentStrokeBuffer.add(StrokePoint(pt.x.toFloat(), pt.y.toFloat(), pt.pressure.toFloat(), pt.time))
             _uiState.value = state.copy(
                 activeStroke = InkStroke(
@@ -353,6 +420,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             id = nextId,
             title = "Bảng #${pageIndex + 1}",
             strokes = strokes,
+            createdAt = padTimestamp(strokes),
             syncKey = key,
             notebook = state.activeNotebook,
             background = _settings.value.defaultBackground
@@ -370,7 +438,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         _uiState.value = state.copy(pages = updated, currentPageIndex = cur, activeStroke = null, selection = emptySet())
         syncImported++
         if (!bleManager.syncState.value.active) {
-            setBanner("Đã nhập ${strokes.size} nét từ trang #${pageIndex + 1} của bảng")
+            setStatus("Đã nhập ${strokes.size} nét từ trang #${pageIndex + 1} của bảng")
         }
         clearHistory()
         savePages()
@@ -380,6 +448,18 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
      * A page written in real time is usually also stored on the pad. Compare stroke start
      * points and lengths; when most strokes match an app page, it is the same page.
      */
+    // When the page was written, from the pad's own timestamps if they look like a real date
+    private fun padTimestamp(strokes: List<InkStroke>): Long {
+        val now = System.currentTimeMillis()
+        val t = strokes.firstOrNull()?.points?.firstOrNull()?.time ?: return now
+        val minSec = 1_483_228_800L
+        return when {
+            t in minSec..(now / 1000 + 86_400) -> t * 1000
+            t in (minSec * 1000)..(now + 86_400_000) -> t
+            else -> now
+        }
+    }
+
     private fun findRealtimeDuplicate(offline: List<InkStroke>, pages: List<NotePage>): Int {
         pages.forEachIndexed { idx, page ->
             if (page.syncKey != null || page.strokes.isEmpty()) return@forEachIndexed
@@ -607,10 +687,12 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         _uiState.value = s.copy(penColorArgb = argb, tool = if (s.tool == DrawTool.ERASER) DrawTool.PEN else s.tool)
+        prefs.edit().putLong("pen_color", argb).apply()
     }
 
     fun setPenWidth(width: Float) {
         _uiState.value = _uiState.value.copy(penWidth = width)
+        prefs.edit().putFloat("pen_width", width).apply()
     }
 
     fun togglePressure() {
@@ -714,6 +796,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         updatePage(s.currentPageIndex) { it.copy(strokes = emptyList()) }
         _uiState.value = _uiState.value.copy(activeStroke = null, selection = emptySet())
         savePages()
+        setBanner("Đã xóa nét trên trang", "Hoàn tác") { undo() }
     }
 
     fun selectPage(index: Int) {
@@ -761,19 +844,77 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deletePage(index: Int) {
+        val p = _uiState.value.pages.getOrNull(index) ?: return
+        deletePages(setOf(p.id))
+    }
+
+    // Deletes pages by id; the snackbar offers "Hoàn tác"
+    fun deletePages(ids: Set<Int>) {
         stopReplay()
         val s = _uiState.value
-        if (index !in s.pages.indices) return
-        val remaining = s.pages.filterIndexed { i, _ -> i != index }
-        val pages = remaining.ifEmpty { listOf(NotePage(id = 1, title = "Trang 1", notebook = s.activeNotebook)) }
-        val cur = when {
-            s.currentPageIndex > index -> s.currentPageIndex - 1
-            s.currentPageIndex == index -> (index - 1).coerceAtLeast(0)
-            else -> s.currentPageIndex
-        }.coerceIn(0, pages.lastIndex)
+        val removed = s.pages.filter { it.id in ids }
+        if (removed.isEmpty()) return
+        takeSnapshot()
+        val currentId = s.currentPage.id
+        val remaining = s.pages.filter { it.id !in ids }
+        val pages = remaining.ifEmpty {
+            listOf(NotePage(id = (s.pages.maxOfOrNull { it.id } ?: 0) + 1, title = "Trang mới", notebook = s.activeNotebook))
+        }
+        val before = removed.count { s.pages.indexOf(it) < s.currentPageIndex }
+        val cur = pages.indexOfFirst { it.id == currentId }.takeIf { it >= 0 }
+            ?: (s.currentPageIndex - before).coerceIn(0, pages.lastIndex)
         _uiState.value = s.copy(pages = pages, currentPageIndex = cur, activeStroke = null, selection = emptySet())
         clearHistory()
         savePages()
+        val label = if (removed.size == 1) "Đã xóa \"${removed[0].title}\"" else "Đã xóa ${removed.size} trang"
+        setBanner(label, "Hoàn tác") { restoreSnapshot() }
+    }
+
+    private fun takeSnapshot() {
+        val s = _uiState.value
+        destructiveSnapshot = Triple(s.pages, s.notebooks, s.currentPageIndex)
+    }
+
+    private fun restoreSnapshot() {
+        val snap = destructiveSnapshot ?: return
+        destructiveSnapshot = null
+        _uiState.value = _uiState.value.copy(
+            pages = snap.first,
+            notebooks = snap.second,
+            currentPageIndex = snap.third.coerceIn(0, snap.first.lastIndex.coerceAtLeast(0)),
+            activeStroke = null,
+            selection = emptySet()
+        )
+        clearHistory()
+        saveNotebooks()
+        savePages()
+        setStatus("Đã hoàn tác")
+    }
+
+    fun setImportantMany(ids: Set<Int>, important: Boolean) {
+        _uiState.value = _uiState.value.copy(
+            pages = _uiState.value.pages.map { if (it.id in ids) it.copy(important = important) else it }
+        )
+        savePages()
+    }
+
+    fun movePagesToNotebook(ids: Set<Int>, notebook: String) {
+        _uiState.value = _uiState.value.copy(
+            pages = _uiState.value.pages.map { if (it.id in ids) it.copy(notebook = notebook) else it }
+        )
+        savePages()
+        setBanner(if (ids.size == 1) "Đã chuyển sang sổ \"$notebook\"" else "Đã chuyển ${ids.size} trang sang sổ \"$notebook\"")
+    }
+
+    fun setTags(index: Int, raw: String) {
+        val tags = raw.split(",", "#").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        updatePage(index) { it.copy(tags = tags) }
+        savePages()
+    }
+
+    fun selectPageById(id: Int) {
+        val idx = _uiState.value.pages.indexOfFirst { it.id == id }
+        if (idx >= 0) selectPage(idx)
     }
 
     fun setActiveNotebook(name: String) {
@@ -806,6 +947,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     /** Deletes a notebook; its pages move to the default notebook (nothing is lost). */
     fun deleteNotebook(name: String) {
         if (name == DEFAULT_NOTEBOOK) return
+        takeSnapshot()
         val s = _uiState.value
         _uiState.value = s.copy(
             notebooks = s.notebooks.filter { it != name },
@@ -814,6 +956,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         )
         saveNotebooks()
         savePages()
+        setBanner("Đã xóa sổ \"$name\", các trang chuyển về \"$DEFAULT_NOTEBOOK\"", "Hoàn tác") { restoreSnapshot() }
     }
 
     fun movePageToNotebook(index: Int, notebook: String) {
@@ -859,7 +1002,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportPdf(allPages: Boolean): String {
         val s = _uiState.value
-        val pages = if (allPages) s.pages.filter { it.strokes.isNotEmpty() } else listOf(s.currentPage)
+        val pages = if (allPages) s.pages.filter { it.strokes.isNotEmpty() }.sortedBy { it.createdAt } else listOf(s.currentPage)
         if (pages.isEmpty()) return "Không có trang nào có nét để xuất"
         val title = if (allPages) "tat_ca_${pages.size}_trang" else s.currentPage.title
         val uri = ExportHelper.exportPdf(getApplication<Application>(), pages, s.usePressure, title)
@@ -868,10 +1011,10 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         return "Đã lưu PDF (${pages.size} trang) vào Documents/QUYTM_ROWRITE"
     }
 
-    fun exportVideo() {
+    fun exportVideo(target: NotePage? = null) {
         val s = _uiState.value
         if (s.busyText != null) return
-        val page = s.currentPage
+        val page = target ?: s.currentPage
         if (page.strokes.isEmpty()) {
             setBanner("Trang trống, không có gì để quay")
             return
@@ -890,6 +1033,64 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             } else {
                 setBanner("Đã lưu video vào Movies/QUYTM_ROWRITE")
                 ExportHelper.shareFile(ctx, uri, "video/mp4")
+            }
+        }
+    }
+
+    // One export entry point for the share sheet: any format, any set of pages
+    fun exportPages(pages: List<NotePage>, format: ExportFormat) {
+        val ctx = getApplication<Application>()
+        val usePressure = _uiState.value.usePressure
+        val list = pages.sortedBy { it.createdAt }
+        if (list.isEmpty()) {
+            setBanner("Chưa chọn trang nào")
+            return
+        }
+        if (format == ExportFormat.VIDEO) {
+            exportVideo(list.first())
+            return
+        }
+        if (_uiState.value.busyText != null) return
+        _uiState.value = _uiState.value.copy(busyText = "Đang xuất ${list.size} trang...", busyProgress = null)
+        viewModelScope.launch {
+            val result: Pair<List<Uri>, String>? = withContext(Dispatchers.IO) {
+                try {
+                    when (format) {
+                        ExportFormat.PDF -> {
+                            val title = if (list.size == 1) list[0].title else "${list.size}_trang"
+                            ExportHelper.exportPdf(ctx, list, usePressure, title)?.let { listOf(it) to "application/pdf" }
+                        }
+                        ExportFormat.PNG -> list.mapNotNull { ExportHelper.exportPng(ctx, it, usePressure) }
+                            .takeIf { it.isNotEmpty() }?.let { it to "image/png" }
+                        ExportFormat.SVG -> list.mapNotNull { ExportHelper.exportSvg(ctx, it, usePressure) }
+                            .takeIf { it.isNotEmpty() }?.let { it to "image/svg+xml" }
+                        ExportFormat.TEXT -> {
+                            val fmt = java.text.SimpleDateFormat("HH:mm dd/MM/yyyy", java.util.Locale.getDefault())
+                            val text = buildString {
+                                for (p in list) {
+                                    append("=== ").append(p.title).append(" (")
+                                        .append(fmt.format(java.util.Date(p.createdAt))).append(") ===\n")
+                                    append(p.ocrText?.ifBlank { null } ?: "(Trang này chưa được nhận dạng chữ)")
+                                    append("\n\n")
+                                }
+                            }
+                            val name = "QUYTM_van_ban_${ExportHelper.stamp()}.txt"
+                            ExportHelper.saveBytes(ctx, name, "text/plain", android.os.Environment.DIRECTORY_DOCUMENTS) { out ->
+                                out.write(text.toByteArray(Charsets.UTF_8))
+                            }?.let { listOf(it) to "text/plain" }
+                        }
+                        ExportFormat.VIDEO -> null
+                    }
+                } catch (e: Throwable) {
+                    null
+                }
+            }
+            _uiState.value = _uiState.value.copy(busyText = null, busyProgress = null)
+            if (result == null) {
+                setBanner("Xuất không thành công")
+            } else {
+                setBanner("Đã xuất ${list.size} trang (${format.label})")
+                ExportHelper.shareFiles(ctx, result.first, result.second)
             }
         }
     }
