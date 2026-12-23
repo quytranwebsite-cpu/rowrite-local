@@ -59,7 +59,8 @@ data class NotePage(
     val background: PaperBackground = PaperBackground.PLAIN,
     /** Text recognised from the handwriting (OCR), if done. */
     val ocrText: String? = null,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val tags: List<String> = emptyList()
 )
 
 object PageStorage {
@@ -75,6 +76,7 @@ object PageStorage {
             pObj.put("notebook", page.notebook)
             pObj.put("bg", page.background.name)
             if (page.ocrText != null) pObj.put("ocr", page.ocrText)
+            if (page.tags.isNotEmpty()) pObj.put("tags", JSONArray(page.tags))
             pObj.put("updatedAt", page.updatedAt)
             val strokesArr = JSONArray()
             for (s in page.strokes) {
@@ -146,7 +148,8 @@ object PageStorage {
                         PaperBackground.PLAIN
                     },
                     ocrText = if (pObj.has("ocr")) pObj.getString("ocr") else null,
-                    updatedAt = pObj.optLong("updatedAt", pObj.optLong("createdAt", System.currentTimeMillis()))
+                    updatedAt = pObj.optLong("updatedAt", pObj.optLong("createdAt", System.currentTimeMillis())),
+                    tags = pObj.optJSONArray("tags")?.let { a -> List(a.length()) { k -> a.getString(k) } } ?: emptyList()
                 )
             )
         }
