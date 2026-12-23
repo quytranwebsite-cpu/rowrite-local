@@ -14,7 +14,24 @@ object PaperSpec {
     const val ASPECT = SENSOR_WIDTH / SENSOR_HEIGHT
 }
 
-enum class DrawTool { PEN, HIGHLIGHTER, ERASER }
+enum class DrawTool { PEN, HIGHLIGHTER, ERASER, SELECT }
+
+enum class PaperBackground(val label: String) {
+    PLAIN("Trơn"), LINED("Kẻ dòng"), GRID("Ô vuông"), DOTS("Chấm")
+}
+
+/** Global ink rendering settings (persisted by the ViewModel). */
+object InkSettings {
+    /** Draw strokes as smooth curves instead of straight segments. */
+    @Volatile
+    var smoothing: Boolean = true
+
+    /** Pressure response: < 1 = more sensitive (thicker on light touch), > 1 = less sensitive. */
+    @Volatile
+    var pressureGamma: Float = 1f
+}
+
+const val DEFAULT_NOTEBOOK = "Sổ chung"
 
 data class StrokePoint(
     val x: Float,
@@ -37,7 +54,12 @@ data class NotePage(
     val createdAt: Long = System.currentTimeMillis(),
     val important: Boolean = false,
     /** Hash of the raw device page this note was imported from (to avoid duplicate imports). */
-    val syncKey: String? = null
+    val syncKey: String? = null,
+    val notebook: String = DEFAULT_NOTEBOOK,
+    val background: PaperBackground = PaperBackground.PLAIN,
+    /** Text recognised from the handwriting (OCR), if done. */
+    val ocrText: String? = null,
+    val updatedAt: Long = System.currentTimeMillis()
 )
 
 object PageStorage {
@@ -50,6 +72,10 @@ object PageStorage {
             pObj.put("createdAt", page.createdAt)
             pObj.put("important", page.important)
             if (page.syncKey != null) pObj.put("syncKey", page.syncKey)
+            pObj.put("notebook", page.notebook)
+            pObj.put("bg", page.background.name)
+            if (page.ocrText != null) pObj.put("ocr", page.ocrText)
+            pObj.put("updatedAt", page.updatedAt)
             val strokesArr = JSONArray()
             for (s in page.strokes) {
                 val sObj = JSONObject()
@@ -112,7 +138,15 @@ object PageStorage {
                     strokes = strokes,
                     createdAt = pObj.optLong("createdAt", System.currentTimeMillis()),
                     important = pObj.optBoolean("important", false),
-                    syncKey = if (pObj.has("syncKey")) pObj.getString("syncKey") else null
+                    syncKey = if (pObj.has("syncKey")) pObj.getString("syncKey") else null,
+                    notebook = pObj.optString("notebook", DEFAULT_NOTEBOOK).ifBlank { DEFAULT_NOTEBOOK },
+                    background = try {
+                        PaperBackground.valueOf(pObj.optString("bg", "PLAIN"))
+                    } catch (e: IllegalArgumentException) {
+                        PaperBackground.PLAIN
+                    },
+                    ocrText = if (pObj.has("ocr")) pObj.getString("ocr") else null,
+                    updatedAt = pObj.optLong("updatedAt", pObj.optLong("createdAt", System.currentTimeMillis()))
                 )
             )
         }
