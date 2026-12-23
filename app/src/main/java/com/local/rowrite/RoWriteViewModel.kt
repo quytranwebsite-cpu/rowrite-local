@@ -132,22 +132,44 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /** Buttons / actions done on the pad itself, mirrored into the app like the original. */
+    /**
+     * Buttons / events from the pad, mapped like the original Royole app:
+     *  - Button 1: sync the pages stored on the pad into the app
+     *  - Button 2: save the current page and start a new blank page
+     *  - "new page created" / "page cleaned" from the pad: notification only
+     *  - Important-note event: toggle the star on the current page
+     */
     private fun handlePadEvent(code: Int, label: String) {
         when (code) {
-            RoWriteProtocol.EVENT_CREATE_NEW_PAGE -> {
-                commitActiveStroke("pad new page")
-                createNewPage()
-                setBanner("Bảng: tạo trang mới")
+            RoWriteProtocol.EVENT_BUTTON_1_TAP -> {
+                if (bleManager.syncState.value.active) {
+                    setBanner("Đang đồng bộ, vui lòng chờ...")
+                } else {
+                    commitActiveStroke("pad button 1")
+                    setBanner("Nút 1: đồng bộ trang từ bảng...")
+                    bleManager.syncAllPages()
+                }
             }
-            RoWriteProtocol.EVENT_CLEAN_PAGE -> {
-                clearCurrentPage()
-                setBanner("Bảng: xóa trang hiện tại")
+            RoWriteProtocol.EVENT_BUTTON_2_TAP -> {
+                commitActiveStroke("pad button 2")
+                if (_uiState.value.currentPage.strokes.isEmpty()) {
+                    setBanner("Nút 2: đã ở trang mới")
+                } else {
+                    createNewPage()
+                    setBanner("Nút 2: đã lưu trang và tạo trang mới")
+                }
             }
+            RoWriteProtocol.EVENT_CREATE_NEW_PAGE -> setBanner("Bảng đã tạo trang mới")
+            RoWriteProtocol.EVENT_CLEAN_PAGE -> setBanner("Bảng: trang đã được xóa trên bảng")
             RoWriteProtocol.EVENT_IMPORTANT_NOTE -> {
-                setImportant(_uiState.value.currentPageIndex, true)
-                setBanner("Bảng: đánh dấu trang quan trọng")
+                val idx = _uiState.value.currentPageIndex
+                val now = !_uiState.value.currentPage.important
+                setImportant(idx, now)
+                setBanner(if (now) "Đã đánh dấu trang quan trọng" else "Đã bỏ đánh dấu quan trọng")
             }
+            RoWriteProtocol.EVENT_LOW_POWER -> setBanner("Pin bảng yếu, hãy sạc bảng")
+            RoWriteProtocol.EVENT_FULL_STORAGE -> setBanner("Bộ nhớ bảng đầy: đồng bộ rồi xóa bộ nhớ bảng")
+            RoWriteProtocol.EVENT_LESS_STORAGE -> setBanner("Bộ nhớ bảng sắp đầy")
             else -> setBanner(label)
         }
     }
@@ -231,7 +253,10 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             state.pages
         }
         val updated = base + newPage
-        _uiState.value = state.copy(pages = updated, currentPageIndex = updated.lastIndex, activeStroke = null)
+        // Stay on the page being written; only jump when the current page is empty
+        val stay = base.isNotEmpty() && state.currentPage.strokes.isNotEmpty()
+        val cur = if (stay) state.currentPageIndex else updated.lastIndex
+        _uiState.value = state.copy(pages = updated, currentPageIndex = cur, activeStroke = null)
         syncImported++
         if (!bleManager.syncState.value.active) {
             setBanner("Đã nhập ${strokes.size} nét từ trang #${pageIndex + 1} của bảng")
