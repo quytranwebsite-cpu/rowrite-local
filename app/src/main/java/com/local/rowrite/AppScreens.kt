@@ -113,6 +113,7 @@ fun AppRoot(viewModel: RoWriteViewModel) {
     var showDeviceSheet by remember { mutableStateOf(false) }
     var showLogSheet by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showLan by remember { mutableStateOf(false) }
     var sharePreselected by remember { mutableStateOf<Set<Int>?>(null) }
     var filterRoWriteOnly by remember { mutableStateOf(true) }
     var renameIndex by remember { mutableStateOf<Int?>(null) }
@@ -281,6 +282,7 @@ fun AppRoot(viewModel: RoWriteViewModel) {
             onManageNotebook = { manageNotebook = it },
             onSettings = { showSettings = true },
             onBackup = { toast(viewModel.exportBackup()) },
+            onWifiSync = { showLan = true },
             onRestore = { restoreLauncher.launch(arrayOf("application/zip", "application/octet-stream", "application/*")) },
             onLog = { showLogSheet = true },
             onGuide = { replayGuide = true }
@@ -298,6 +300,11 @@ fun AppRoot(viewModel: RoWriteViewModel) {
             onMove = { moveIds = setOf(uiState.currentPage.id) },
             onNewPage = { newPage() }
         )
+    }
+
+    // ------------------------------------------------------------------ Wi-Fi sync sheet
+    if (showLan) {
+        LanSyncSheet(viewModel = viewModel, onDismiss = { showLan = false })
     }
 
     // ------------------------------------------------------------------ share sheet

@@ -99,6 +99,12 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        // Quiet Wi-Fi sync with the paired computer, if any
+        viewModel.onAppResumed()
+    }
 }
 
 internal val InkColors = listOf(

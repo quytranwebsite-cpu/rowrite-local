@@ -24,6 +24,12 @@ import com.local.rowrite.model.NotePage
 import com.local.rowrite.model.PageStorage
 import com.local.rowrite.model.PaperBackground
 import com.local.rowrite.model.StrokePoint
+import com.local.rowrite.model.isPristine
+import com.local.rowrite.sync.FoundPc
+import com.local.rowrite.sync.LanSyncClient
+import com.local.rowrite.sync.LanSyncException
+import com.local.rowrite.sync.LanSyncResult
+import com.local.rowrite.sync.PairedPc
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -36,8 +42,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 
 /** 0 = follow system, 1 = light, 2 = dark */
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
@@ -63,6 +71,18 @@ data class UiMessage(
     val text: String,
     val actionLabel: String? = null,
     val action: (() -> Unit)? = null
+)
+
+/** Wi-Fi sync with the QUYTM ROWRITE Windows app. */
+data class LanUiState(
+    val paired: PairedPc? = null,
+    val busy: Boolean = false,
+    val searching: Boolean = false,
+    val searched: Boolean = false,
+    val found: List<FoundPc> = emptyList(),
+    val lastSync: Long = 0L,
+    val lastResult: String? = null,
+    val error: String? = null
 )
 
 data class RoWriteUiState(
@@ -100,6 +120,11 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
     val bleManager = RoWriteBleManager.get(application)
     private val storageFile = File(application.filesDir, "rowrite_pages.json")
     private val prefs = application.getSharedPreferences("rowrite_ui", android.content.Context.MODE_PRIVATE)
+
+    private val tombFile = File(application.filesDir, "rowrite_deleted.json")
+    private val lanBaseFile = File(application.filesDir, "rowrite_lan_base.json")
+    /** Deleted pages (uid -> time), so a deletion reaches the other devices. */
+    private val tombstones = HashMap<String, Long>()
 
     private val _uiState = MutableStateFlow(RoWriteUiState())
     val uiState: StateFlow<RoWriteUiState> = _uiState.asStateFlow()
@@ -147,8 +172,28 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
 
     private var replayJob: Job? = null
 
+    // Wi-Fi sync
+    private val lanDeviceId: String by lazy {
+        prefs.getString("lan_device_id", null) ?: UUID.randomUUID().toString().also {
+            prefs.edit().putString("lan_device_id", it).apply()
+        }
+    }
+    private val lanClient by lazy {
+        val name = listOf(android.os.Build.MANUFACTURER, android.os.Build.MODEL)
+            .filter { !it.isNullOrBlank() }.distinct().joinToString(" ").ifBlank { "Điện thoại Android" }
+        LanSyncClient(lanDeviceId, name)
+    }
+    private val _lan = MutableStateFlow(
+        LanUiState(
+            paired = PairedPc.fromJson(prefs.getString("lan_pc", null)),
+            lastSync = prefs.getLong("lan_last_sync", 0L)
+        )
+    )
+    val lanState: StateFlow<LanUiState> = _lan.asStateFlow()
+
     init {
         applySettings(_settings.value)
+        loadTombstones()
         loadSavedPages()
         _uiState.value = _uiState.value.copy(
             penColorArgb = prefs.getLong("pen_color", 0xFF111827),
@@ -289,8 +334,10 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
                 setBanner(text)
             }
         }
+        val newPages = syncImported
         syncImported = 0
         syncSkipped = 0
+        if (newPages > 0 && _lan.value.paired != null) lanSyncNow(manual = false)
     }
 
     /**
@@ -865,6 +912,9 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             ?: (s.currentPageIndex - before).coerceIn(0, pages.lastIndex)
         _uiState.value = s.copy(pages = pages, currentPageIndex = cur, activeStroke = null, selection = emptySet())
         clearHistory()
+        val now = System.currentTimeMillis()
+        removed.filter { !it.isPristine() }.forEach { tombstones[it.uid] = now }
+        saveTombstones()
         savePages()
         val label = if (removed.size == 1) "Đã xóa \"${removed[0].title}\"" else "Đã xóa ${removed.size} trang"
         setBanner(label, "Hoàn tác") { restoreSnapshot() }
@@ -886,6 +936,8 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             selection = emptySet()
         )
         clearHistory()
+        snap.first.forEach { tombstones.remove(it.uid) }
+        saveTombstones()
         saveNotebooks()
         savePages()
         setStatus("Đã hoàn tác")
@@ -893,14 +945,14 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
 
     fun setImportantMany(ids: Set<Int>, important: Boolean) {
         _uiState.value = _uiState.value.copy(
-            pages = _uiState.value.pages.map { if (it.id in ids) it.copy(important = important) else it }
+            pages = _uiState.value.pages.map { if (it.id in ids && it.important != important) it.copy(important = important, updatedAt = System.currentTimeMillis()) else it }
         )
         savePages()
     }
 
     fun movePagesToNotebook(ids: Set<Int>, notebook: String) {
         _uiState.value = _uiState.value.copy(
-            pages = _uiState.value.pages.map { if (it.id in ids) it.copy(notebook = notebook) else it }
+            pages = _uiState.value.pages.map { if (it.id in ids && it.notebook != notebook) it.copy(notebook = notebook, updatedAt = System.currentTimeMillis()) else it }
         )
         savePages()
         setBanner(if (ids.size == 1) "Đã chuyển sang sổ \"$notebook\"" else "Đã chuyển ${ids.size} trang sang sổ \"$notebook\"")
@@ -936,7 +988,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         if (n.isEmpty() || n in s.notebooks || old !in s.notebooks) return false
         _uiState.value = s.copy(
             notebooks = s.notebooks.map { if (it == old) n else it },
-            pages = s.pages.map { if (it.notebook == old) it.copy(notebook = n) else it },
+            pages = s.pages.map { if (it.notebook == old) it.copy(notebook = n, updatedAt = System.currentTimeMillis()) else it },
             activeNotebook = if (s.activeNotebook == old) n else s.activeNotebook
         )
         saveNotebooks()
@@ -951,7 +1003,7 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         val s = _uiState.value
         _uiState.value = s.copy(
             notebooks = s.notebooks.filter { it != name },
-            pages = s.pages.map { if (it.notebook == name) it.copy(notebook = DEFAULT_NOTEBOOK) else it },
+            pages = s.pages.map { if (it.notebook == name) it.copy(notebook = DEFAULT_NOTEBOOK, updatedAt = System.currentTimeMillis()) else it },
             activeNotebook = if (s.activeNotebook == name) DEFAULT_NOTEBOOK else s.activeNotebook
         )
         saveNotebooks()
@@ -1121,7 +1173,8 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             val added = mutableListOf<NotePage>()
             for (p in backup.pages) {
                 val dup = existing.any { e ->
-                    (p.syncKey != null && e.syncKey == p.syncKey) ||
+                    e.uid == p.uid ||
+                        (p.syncKey != null && e.syncKey == p.syncKey) ||
                         (e.createdAt == p.createdAt && e.title == p.title && e.strokes.size == p.strokes.size)
                 }
                 if (dup) continue
@@ -1141,6 +1194,204 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
             savePages()
             setBanner("Khôi phục xong: ${added.size} trang mới, ${backup.pages.size - added.size} trang đã có")
         }
+    }
+
+    // ---------------------------------------------------------------- Wi-Fi sync (Windows app)
+
+    private fun loadTombstones() {
+        tombstones.clear()
+        try {
+            if (tombFile.exists()) {
+                val o = JSONObject(tombFile.readText())
+                val oldest = System.currentTimeMillis() - 180L * 24 * 3600 * 1000
+                o.keys().forEach { k -> val t = o.getLong(k); if (t >= oldest) tombstones[k] = t }
+            }
+        } catch (e: Throwable) {
+        }
+    }
+
+    private fun saveTombstones() {
+        try {
+            val o = JSONObject()
+            tombstones.forEach { (k, v) -> o.put(k, v) }
+            tombFile.writeText(o.toString())
+        } catch (e: Throwable) {
+        }
+    }
+
+    private fun loadLanBase(): Map<String, Long> {
+        val out = HashMap<String, Long>()
+        try {
+            if (lanBaseFile.exists()) {
+                val o = JSONObject(lanBaseFile.readText())
+                if (o.optString("pcId") == _lan.value.paired?.pcId) {
+                    val b = o.getJSONObject("base")
+                    b.keys().forEach { k -> out[k] = b.getLong(k) }
+                }
+            }
+        } catch (e: Throwable) {
+        }
+        return out
+    }
+
+    private fun saveLanBase(pcId: String, base: Map<String, Long>) {
+        try {
+            val b = JSONObject()
+            base.forEach { (k, v) -> b.put(k, v) }
+            lanBaseFile.writeText(JSONObject().put("pcId", pcId).put("base", b).toString())
+        } catch (e: Throwable) {
+        }
+    }
+
+    /** Looks for computers running QUYTM ROWRITE on the same Wi-Fi. */
+    fun lanDiscover() {
+        if (_lan.value.searching) return
+        _lan.value = _lan.value.copy(searching = true, error = null)
+        viewModelScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                try { lanClient.discover(2000) } catch (e: Throwable) { emptyList() }
+            }
+            _lan.value = _lan.value.copy(searching = false, searched = true, found = found)
+        }
+    }
+
+    /** Pairs with a computer using the 6-digit code shown on its screen. */
+    fun lanPair(host: String, port: Int, code: String) {
+        if (_lan.value.busy) return
+        val c = code.filter { it.isDigit() }
+        if (c.length != 6) {
+            _lan.value = _lan.value.copy(error = "Mã ghép gồm 6 chữ số")
+            return
+        }
+        if (host.isBlank()) {
+            _lan.value = _lan.value.copy(error = "Chưa chọn máy tính hoặc nhập địa chỉ IP")
+            return
+        }
+        _lan.value = _lan.value.copy(busy = true, error = null)
+        viewModelScope.launch {
+            try {
+                val pc = withContext(Dispatchers.IO) { lanClient.pair(host.trim(), port, c) }
+                prefs.edit().putString("lan_pc", pc.toJson()).remove("lan_last_sync").apply()
+                lanBaseFile.delete()
+                _lan.value = LanUiState(paired = pc)
+                setBanner("Đã ghép với máy tính ${pc.pcName}")
+                lanSyncNow(manual = true)
+            } catch (e: LanSyncException) {
+                _lan.value = _lan.value.copy(busy = false, error = e.message)
+            } catch (e: Throwable) {
+                _lan.value = _lan.value.copy(busy = false, error = "Ghép lỗi: ${e.message}")
+            }
+        }
+    }
+
+    fun lanUnpair() {
+        prefs.edit().remove("lan_pc").remove("lan_last_sync").apply()
+        lanBaseFile.delete()
+        _lan.value = LanUiState()
+        setBanner("Đã bỏ ghép máy tính. Ghi chú trên điện thoại vẫn giữ nguyên.")
+    }
+
+    /** Called when the app comes to the front: quiet sync if the last one is older than a minute. */
+    fun onAppResumed() {
+        val st = _lan.value
+        if (st.paired != null && !st.busy && System.currentTimeMillis() - st.lastSync > 60_000) {
+            lanSyncNow(manual = false)
+        }
+    }
+
+    fun lanSyncNow(manual: Boolean = true) {
+        val pc = _lan.value.paired ?: return
+        if (_lan.value.busy) return
+        _lan.value = _lan.value.copy(busy = true, error = null)
+        if (manual) setStatus("Đang đồng bộ Wi-Fi với ${pc.pcName}...")
+        viewModelScope.launch {
+            val snapshot = _uiState.value.pages
+            val tombSnap = HashMap(tombstones)
+            val base = loadLanBase()
+            try {
+                val (usedPc, result) = withContext(Dispatchers.IO) {
+                    try {
+                        pc to lanClient.sync(pc, snapshot, tombSnap, base)
+                    } catch (e: LanSyncException) {
+                        if (!e.unreachable) throw e
+                        // The computer may have a new IP address: look for it by id and retry once
+                        val again = lanClient.discover(1500).firstOrNull { it.id == pc.pcId } ?: throw e
+                        val moved = pc.copy(host = again.host, port = again.port)
+                        moved to lanClient.sync(moved, snapshot, tombSnap, base)
+                    }
+                }
+                applyLanResult(snapshot, tombSnap, result)
+                saveLanBase(usedPc.pcId, result.base)
+                val now = System.currentTimeMillis()
+                val edit = prefs.edit().putLong("lan_last_sync", now)
+                if (usedPc != pc) edit.putString("lan_pc", usedPc.toJson())
+                edit.apply()
+                val parts = mutableListOf<String>()
+                if (result.pulled > 0) parts += "nhận ${result.pulled} trang"
+                if (result.pushed > 0) parts += "gửi ${result.pushed} trang"
+                if (result.removeUids.isNotEmpty()) parts += "xóa ${result.removeUids.size} trang"
+                if (result.conflicts > 0) parts += "${result.conflicts} trang sửa cả hai nơi (giữ cả hai bản)"
+                val text = if (parts.isEmpty()) "Wi-Fi: đã khớp với ${usedPc.pcName}" else "Wi-Fi: " + parts.joinToString(", ")
+                _lan.value = _lan.value.copy(paired = usedPc, busy = false, lastSync = now, lastResult = text, error = null)
+                if (manual || parts.isNotEmpty()) setBanner(text) else setStatus(text)
+            } catch (e: LanSyncException) {
+                if (e.notPaired) {
+                    prefs.edit().remove("lan_pc").remove("lan_last_sync").apply()
+                    lanBaseFile.delete()
+                    _lan.value = LanUiState(error = e.message)
+                    setBanner(e.message ?: "Máy tính đã bỏ ghép")
+                } else {
+                    _lan.value = _lan.value.copy(busy = false, error = e.message)
+                    if (manual) setBanner(e.message ?: "Đồng bộ Wi-Fi lỗi", "Thử lại") { lanSyncNow(true) }
+                }
+            } catch (e: Throwable) {
+                _lan.value = _lan.value.copy(busy = false, error = "Đồng bộ Wi-Fi lỗi: ${e.message}")
+                if (manual) setBanner("Đồng bộ Wi-Fi lỗi: ${e.message}")
+            }
+        }
+    }
+
+    // Applies what the computer sent. Pages edited on the phone while the sync ran are kept
+    // (the next sync sends them).
+    private fun applyLanResult(snapshot: List<NotePage>, tombSnap: Map<String, Long>, r: LanSyncResult) {
+        val snapUpdated = snapshot.associate { it.uid to it.updatedAt }
+        val s = _uiState.value
+        val currentId = s.currentPage.id
+        val freshInstall = s.pages.all { it.isPristine() }
+        val pages = s.pages.toMutableList()
+        var nextId = (pages.maxOfOrNull { it.id } ?: 0) + 1
+        var changed = false
+        for (p in r.upserts) {
+            val i = pages.indexOfFirst { it.uid == p.uid }
+            if (i >= 0) {
+                if (pages[i].updatedAt != snapUpdated[p.uid]) continue
+                pages[i] = p.copy(id = pages[i].id)
+            } else {
+                pages.add(p.copy(id = nextId++))
+            }
+            changed = true
+        }
+        if (pages.removeAll { it.uid in r.removeUids && it.updatedAt == snapUpdated[it.uid] }) changed = true
+        if (freshInstall && r.upserts.isNotEmpty()) {
+            if (pages.removeAll { it.isPristine() }) changed = true
+        }
+        // Deletion marks: the merged ones, plus any made on the phone during the sync
+        val merged = HashMap(r.tombstones)
+        tombstones.forEach { (k, v) -> if (tombSnap[k] != v) merged[k] = v }
+        tombstones.clear()
+        tombstones.putAll(merged)
+        saveTombstones()
+        if (!changed) return
+        stopReplay()
+        if (pages.isEmpty()) {
+            pages.add(NotePage(id = nextId, title = "Trang mới", notebook = s.activeNotebook))
+        }
+        val cur = pages.indexOfFirst { it.id == currentId }.takeIf { it >= 0 } ?: pages.lastIndex
+        val notebooks = (s.notebooks + pages.map { it.notebook }).distinct()
+        _uiState.value = s.copy(pages = pages, currentPageIndex = cur, notebooks = notebooks, activeStroke = null, selection = emptySet())
+        clearHistory()
+        saveNotebooks()
+        savePages()
     }
 
     // ---------------------------------------------------------------- handwriting recognition
@@ -1198,8 +1449,13 @@ class RoWriteViewModel(application: Application) : AndroidViewModel(application)
         var pages = _uiState.value.pages
         if (storageFile.exists()) {
             try {
-                val loaded = PageStorage.fromJson(storageFile.readText())
+                val text = storageFile.readText()
+                val loaded = PageStorage.fromJson(text)
                 if (loaded.isNotEmpty()) pages = loaded
+                // Pages from older versions get a permanent uid now (needed by Wi-Fi sync)
+                if (loaded.isNotEmpty() && !text.contains("\"uid\"")) {
+                    storageFile.writeText(PageStorage.toJson(loaded))
+                }
             } catch (e: Throwable) {
                 // Keep a backup of the unreadable file instead of losing it on the next save
                 try {

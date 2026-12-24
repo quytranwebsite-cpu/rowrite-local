@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -102,6 +103,7 @@ internal fun LibraryScreen(
     onManageNotebook: (String) -> Unit,
     onSettings: () -> Unit,
     onBackup: () -> Unit,
+    onWifiSync: () -> Unit,
     onRestore: () -> Unit,
     onLog: () -> Unit,
     onGuide: () -> Unit
@@ -116,6 +118,7 @@ internal fun LibraryScreen(
     var selected by remember { mutableStateOf(setOf<Int>()) }
     var showMenu by remember { mutableStateOf(false) }
     val selecting = selected.isNotEmpty()
+    val lan by viewModel.lanState.collectAsState()
 
     BackHandler(enabled = selecting) { selected = emptySet() }
 
@@ -189,17 +192,27 @@ internal fun LibraryScreen(
                     title = {
                         Column {
                             Text("QUYTM ROWRITE", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            val lanPc = lan.paired
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = if (lanPc != null) Modifier.clickable { onWifiSync() } else Modifier
+                            ) {
                                 Icon(
-                                    Icons.Default.Lock,
+                                    if (lanPc != null) Icons.Default.Wifi else Icons.Default.Lock,
                                     contentDescription = null,
                                     modifier = Modifier.size(12.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Text(
-                                    "Dữ liệu chỉ lưu trên máy này",
+                                    when {
+                                        lanPc == null -> "Dữ liệu chỉ lưu trên máy này"
+                                        lan.busy -> "Wi-Fi: đang đồng bộ với ${lanPc.pcName}..."
+                                        else -> "Wi-Fi: đồng bộ ${lanTimeText(lan.lastSync)}"
+                                    },
                                     fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -224,6 +237,11 @@ internal fun LibraryScreen(
                                 Icon(Icons.Default.MoreVert, contentDescription = "Thêm")
                             }
                             DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Đồng bộ Wi-Fi với máy tính") },
+                                    leadingIcon = { Icon(Icons.Default.Wifi, contentDescription = null) },
+                                    onClick = { showMenu = false; onWifiSync() }
+                                )
                                 DropdownMenuItem(
                                     text = { Text("Sao lưu tất cả (.zip)") },
                                     leadingIcon = { Icon(Icons.Default.Backup, contentDescription = null) },
