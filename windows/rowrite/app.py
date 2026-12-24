@@ -348,7 +348,7 @@ class MainWindow(QMainWindow):
         self.store = store
         self.ble = ble
         s = store.settings
-        self.current_index = max(len(store.pages) - 1, 0)
+        self.current_index = max(range(len(store.pages)), key=lambda i: store.pages[i].updated_at) if store.pages else 0
         self.tool = "PEN"
         self.pen_color = int(s.get("pen_color", 0xFF111827))
         self.pen_width = float(s.get("pen_width", 4.0))
@@ -835,6 +835,7 @@ class MainWindow(QMainWindow):
                 it.setSelected(True)
             if p.id == cur_id:
                 lst.setCurrentItem(it, QItemSelectionModel.NoUpdate)
+                lst.scrollToItem(it)
         lst.blockSignals(False)
         total = len(self.store.pages)
         empty = all(not p.strokes for p in self.store.pages)
@@ -993,6 +994,9 @@ class MainWindow(QMainWindow):
                 self.commit_active()
             self._last_pen_time = pt.time
             if pt.pressure > 0:
+                if not self._buf and self.current_page().sync_key is not None:
+                    # The pad writes on a fresh page after the pages it stored: keep synced pages as they are
+                    self.new_page(from_pad=True)
                 self._buf.append(StrokePoint(float(pt.x), float(pt.y), float(pt.pressure), pt.time))
                 self.active_stroke = InkStroke(list(self._buf), self.pen_color, self.pen_width, self.tool == "HIGHLIGHTER")
             else:
