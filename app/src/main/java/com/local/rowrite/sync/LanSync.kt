@@ -285,11 +285,11 @@ class LanSyncClient(private val deviceId: String, private val deviceName: String
         local.values.forEach { if (it.uid !in removeLocal) finalPages[it.uid] = it.updatedAt }
         upserts.forEach { finalPages[it.uid] = it.updatedAt }
         // A deletion only wins over an older version of the page
-        val it = tombs.entries.iterator()
-        while (it.hasNext()) {
-            val e = it.next()
+        val iter = tombs.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
             val live = finalPages[e.key] ?: continue
-            if (live > e.value) it.remove() else finalPages.remove(e.key)
+            if (live > e.value) iter.remove() else finalPages.remove(e.key)
         }
 
         val pushArr = JSONArray(PageStorage.toJson(push.values.filter { it.uid in finalPages }))
