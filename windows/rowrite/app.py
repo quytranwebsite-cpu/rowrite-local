@@ -23,6 +23,7 @@ from .model import (
     BACKGROUND_LABELS, BACKGROUNDS, DEFAULT_NOTEBOOK, INK_COLORS, InkStroke, NotePage, StrokePoint, now_ms,
 )
 from .store import Store
+from .sync_server import LanSyncServer, local_ips, pc_name
 
 DAY_MS = 86_400_000
 RED = "#DC2626"
@@ -247,7 +248,9 @@ class SettingsDialog(QDialog):
         self.auto_wipe.setChecked(self.s["auto_wipe"])
         self.auto_reconnect = QCheckBox("Tự kết nối lại bảng lần trước khi mở app")
         self.auto_reconnect.setChecked(self.s["auto_reconnect"])
-        for w in (self.auto_sync, self.auto_wipe, self.auto_reconnect):
+        self.lan_enabled = QCheckBox("Cho phép điện thoại đồng bộ qua Wi-Fi với máy này")
+        self.lan_enabled.setChecked(self.s.get("lan_enabled", True))
+        for w in (self.auto_sync, self.auto_wipe, self.auto_reconnect, self.lan_enabled):
             f.addWidget(w)
         lay.addWidget(g)
         g = QGroupBox("Viết")
@@ -296,6 +299,7 @@ class SettingsDialog(QDialog):
             auto_sync=self.auto_sync.isChecked(),
             auto_wipe=self.auto_wipe.isChecked(),
             auto_reconnect=self.auto_reconnect.isChecked(),
+            lan_enabled=self.lan_enabled.isChecked(),
             mouse_draw=self.mouse_draw.isChecked(),
             smoothing=self.smoothing.isChecked(),
             use_pressure=self.pressure.isChecked(),
@@ -304,6 +308,110 @@ class SettingsDialog(QDialog):
             theme=self.theme.currentData(),
         )
         return s
+
+
+class PairDialog(QDialog):
+    def __init__(self, lan: LanSyncServer, store: Store, parent=None):
+        super().__init__(parent)
+        self.lan = lan
+        self.store = store
+        self._paired_now = None
+        self.setWindowTitle("Đồng bộ Wi-Fi với điện thoại")
+        self.resize(480, 460)
+        lay = QVBoxLayout(self)
+        info = QLabel("Điện thoại và máy tính cần dùng chung một mạng Wi-Fi.\n"
+                      "Trên app Android: Thư viện → ⋮ → Đồng bộ Wi-Fi với máy tính → Tìm máy tính, "
+                      "chọn máy này rồi nhập mã dưới đây.")
+        info.setWordWrap(True)
+        lay.addWidget(info)
+        self.code = QLabel()
+        f = QFont()
+        f.setPointSize(30)
+        f.setBold(True)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 6)
+        self.code.setFont(f)
+        self.code.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.code)
+        self.timer_label = QLabel()
+        self.timer_label.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.timer_label)
+        self.addr = QLabel()
+        self.addr.setWordWrap(True)
+        self.addr.setStyleSheet("color: gray;")
+        lay.addWidget(self.addr)
+        new_code = QPushButton("Tạo mã mới")
+        new_code.clicked.connect(self.new_code)
+        lay.addWidget(new_code)
+        lay.addWidget(QLabel("Điện thoại đã ghép:"))
+        self.devices = QListWidget()
+        lay.addWidget(self.devices, 1)
+        row = QHBoxLayout()
+        unpair = QPushButton("Bỏ ghép điện thoại đã chọn")
+        unpair.clicked.connect(self.unpair)
+        close = QPushButton("Đóng")
+        close.clicked.connect(self.accept)
+        row.addWidget(unpair)
+        row.addStretch(1)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self._tick = QTimer(self)
+        self._tick.timeout.connect(self.update_view)
+        self._tick.start(1000)
+        lan.paired.connect(self.on_paired)
+        self.new_code()
+        self.refresh_devices()
+
+    def new_code(self):
+        self._paired_now = None
+        self.code.setText(self.lan.start_pairing())
+        self.update_view()
+
+    def update_view(self):
+        if self._paired_now:
+            self.timer_label.setText(f"Đã ghép với {self._paired_now}. Điện thoại sẽ tự đồng bộ.")
+        else:
+            left = self.lan.pairing_seconds_left()
+            if left > 0:
+                self.timer_label.setText(f"Mã ghép còn hiệu lực {left // 60}:{left % 60:02d}")
+            else:
+                self.code.setText("------")
+                self.timer_label.setText("Mã đã hết hạn, bấm \"Tạo mã mới\"")
+        ips = ", ".join(local_ips()) or "không rõ"
+        self.addr.setText(f"Máy tính: {pc_name()} • IP: {ips} • cổng {self.lan.port}\nTrạng thái: {self.lan.status}")
+
+    def refresh_devices(self):
+        self.devices.clear()
+        for dev_id, d in self.store.paired.items():
+            last = d.get("lastSync") or 0
+            when = fmt_time(last) if last else "chưa đồng bộ"
+            it = QListWidgetItem(f"{d.get('name', 'Điện thoại')}  •  lần cuối: {when}")
+            it.setData(Qt.UserRole, dev_id)
+            self.devices.addItem(it)
+        if not self.store.paired:
+            it = QListWidgetItem("(chưa có)")
+            it.setFlags(Qt.NoItemFlags)
+            self.devices.addItem(it)
+
+    def on_paired(self, name: str):
+        self._paired_now = name
+        self.code.setText("✓")
+        self.refresh_devices()
+        self.update_view()
+
+    def unpair(self):
+        it = self.devices.currentItem()
+        if it is None or it.data(Qt.UserRole) is None:
+            return
+        self.lan.unpair(it.data(Qt.UserRole))
+        self.refresh_devices()
+
+    def done(self, r):
+        self.lan.stop_pairing()
+        try:
+            self.lan.paired.disconnect(self.on_paired)
+        except Exception:
+            pass
+        super().done(r)
 
 
 class LogDialog(QDialog):
@@ -374,8 +482,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.resize(1280, 860)
         self.setAcceptDrops(True)
+        self.lan = LanSyncServer(store, self)
         self._build_ui()
         self._connect_ble()
+        self.lan.synced.connect(self.on_lan_synced)
+        self.lan.data_changed.connect(self.on_lan_data)
+        self.lan.status_changed.connect(lambda _s: self.refresh_lan())
+        if s.get("lan_enabled", True):
+            QTimer.singleShot(0, self.start_lan)
         self.refresh_all()
         if not s.get("onboarded"):
             QTimer.singleShot(300, self.show_welcome)
@@ -455,6 +569,8 @@ class MainWindow(QMainWindow):
         self.a_wipe = self._act("Xóa bộ nhớ bảng...", self.wipe_device)
         self.a_new_nb = self._act("Sổ mới...", self.new_notebook)
         self.a_search = self._act("Tìm kiếm", lambda: self.search.setFocus(), "Ctrl+F")
+        self.a_lan = self._act("Đồng bộ Wi-Fi với điện thoại...", self.open_pairing, "Ctrl+Shift+W",
+                               tip="Ghép điện thoại để đồng bộ ghi chú qua Wi-Fi")
 
         self.tool_group = QActionGroup(self)
         self.tool_actions = {}
@@ -468,7 +584,7 @@ class MainWindow(QMainWindow):
         # Menus
         mb = self.menuBar()
         m = mb.addMenu("&Tệp")
-        for a in (self.a_new, None, self.a_export, self.a_backup, self.a_restore, None):
+        for a in (self.a_new, None, self.a_export, self.a_backup, self.a_restore, None, self.a_lan, None):
             m.addSeparator() if a is None else m.addAction(a)
         m.addAction("Thoát", self.close)
         m = mb.addMenu("&Sửa")
@@ -539,6 +655,7 @@ class MainWindow(QMainWindow):
         tb.addAction(self.a_zoom_in)
         tb.addSeparator()
         tb.addAction(self.a_export)
+        tb.addAction(self.a_lan)
 
         # Library (left dock)
         lib = QWidget()
@@ -660,6 +777,9 @@ class MainWindow(QMainWindow):
         self.device_label = QLabel()
         self.device_label.setMinimumWidth(320)
         sb.addWidget(self.device_label)
+        self.lan_label = QLabel()
+        self.lan_label.setStyleSheet("color: gray;")
+        sb.addWidget(self.lan_label)
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(180)
         self.progress.setVisible(False)
@@ -711,6 +831,61 @@ class MainWindow(QMainWindow):
         self.refresh_library()
         self.refresh_device()
         self.refresh_tools()
+        self.refresh_lan()
+
+    def refresh_lan(self):
+        if not getattr(self, "lan_label", None):
+            return
+        if not self.lan.enabled:
+            self.lan_label.setText("  Wi-Fi: tắt")
+            return
+        n = len(self.store.paired)
+        last = max((d.get("lastSync") or 0 for d in self.store.paired.values()), default=0)
+        if n == 0:
+            text = "  Wi-Fi: sẵn sàng (chưa ghép điện thoại)"
+        elif last:
+            text = f"  Wi-Fi: đồng bộ lúc {short_time(last)}"
+        else:
+            text = f"  Wi-Fi: đã ghép {n} điện thoại"
+        self.lan_label.setText(text)
+
+    def start_lan(self):
+        try:
+            import asyncio
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.lan.start()
+
+    def open_pairing(self):
+        if not self.lan.enabled:
+            self.store.settings["lan_enabled"] = True
+            self.save_meta()
+            self.start_lan()
+        PairDialog(self.lan, self.store, self).exec()
+        self.refresh_lan()
+
+    def on_lan_synced(self, name: str, stats: dict):
+        got = stats.get("received", 0)
+        gone = stats.get("removed", 0)
+        sent = stats.get("pulled", 0)
+        parts = []
+        if got:
+            parts.append(f"nhận {got} trang")
+        if sent:
+            parts.append(f"gửi {sent} trang")
+        if gone:
+            parts.append(f"xóa {gone} trang")
+        self.show_message(f"Đã đồng bộ Wi-Fi với {name}" + (": " + ", ".join(parts) if parts else " (không có gì mới)"))
+        self.refresh_lan()
+
+    def on_lan_data(self):
+        self.current_index = min(self.current_index, len(self.store.pages) - 1)
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.refresh_notebooks()
+        self.refresh_editor()
+        self.refresh_library()
 
     def refresh_editor(self):
         page = self.current_page()
@@ -1291,6 +1466,8 @@ class MainWindow(QMainWindow):
                 p.strokes, p.notebook = list(contents[p.id][0]), contents[p.id][1]
         self.store.pages = pages
         self.store.notebooks = notebooks
+        for p in pages:
+            self.store.deleted.pop(p.uid, None)
         self.current_index = cur
         self.undo_stack.clear()
         self.redo_stack.clear()
@@ -1305,6 +1482,8 @@ class MainWindow(QMainWindow):
             return
         self.stop_replay()
         self.take_snapshot()
+        self.store.mark_deleted(removed)
+        self.save_meta()
         cur_id = self.current_page().id
         remaining = [p for p in self.store.pages if p.id not in ids]
         if not remaining:
@@ -1392,6 +1571,7 @@ class MainWindow(QMainWindow):
         for p in self.store.pages:
             if p.id in ids:
                 p.notebook = nb
+                self.touch_page(p)
         self.save()
         self.refresh_all()
         self.show_message(f"Đã chuyển {len(ids)} trang sang sổ \"{nb}\"")
@@ -1403,6 +1583,7 @@ class MainWindow(QMainWindow):
         for p in self.store.pages:
             if p.id in ids:
                 p.important = value
+                self.touch_page(p)
         self.save()
         self.refresh_editor()
         self.refresh_library()
@@ -1458,6 +1639,7 @@ class MainWindow(QMainWindow):
         for p in self.store.pages:
             if p.notebook == nb:
                 p.notebook = name
+                self.touch_page(p)
         if self.store.active_notebook == nb:
             self.store.active_notebook = name
         self.save()
@@ -1476,6 +1658,7 @@ class MainWindow(QMainWindow):
         for p in self.store.pages:
             if p.notebook == nb:
                 p.notebook = DEFAULT_NOTEBOOK
+                self.touch_page(p)
         self.store.active_notebook = DEFAULT_NOTEBOOK
         self.save()
         self.save_meta()
@@ -1638,6 +1821,10 @@ class MainWindow(QMainWindow):
         render.InkSettings.gamma = s["gamma"]
         self.ble.auto_sync = s["auto_sync"]
         self.save_meta()
+        if s.get("lan_enabled", True) and not self.lan.enabled:
+            self.start_lan()
+        elif not s.get("lan_enabled", True) and self.lan.enabled:
+            self.lan.stop()
         apply_theme(QApplication.instance(), s["theme"])
         self._thumbs.clear()
         self.refresh_all()
@@ -1681,6 +1868,7 @@ class MainWindow(QMainWindow):
         self.commit_active()
         self.save()
         self.save_meta()
+        self.lan.stop()
         if self.ble.client is not None:
             self.ble.disconnect()
         super().closeEvent(e)

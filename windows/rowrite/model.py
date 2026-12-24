@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from dataclasses import dataclass, field
 
 SENSOR_W = 9035.0
@@ -57,6 +58,8 @@ class NotePage:
     ocr_text: str | None = None
     updated_at: int = field(default_factory=now_ms)
     tags: list = field(default_factory=list)
+    # Global id, the same on every device (used by Wi-Fi sync)
+    uid: str = field(default_factory=lambda: str(uuid.uuid4()))
 
     def point_count(self) -> int:
         return sum(len(s.points) for s in self.strokes)
@@ -65,6 +68,7 @@ class NotePage:
 def page_to_dict(p: NotePage) -> dict:
     d = {
         "id": p.id,
+        "uid": p.uid,
         "title": p.title,
         "createdAt": p.created_at,
         "important": p.important,
@@ -111,6 +115,7 @@ def page_from_dict(d: dict) -> NotePage:
         ocr_text=d.get("ocr"),
         updated_at=int(d.get("updatedAt", created)),
         tags=[str(t) for t in d.get("tags", [])],
+        uid=str(d.get("uid") or uuid.uuid4()),
     )
 
 
