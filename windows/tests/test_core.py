@@ -46,13 +46,13 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual((pressed[3].x, pressed[3].y), (3000, 3000))
 
     def test_assembler(self):
-        payload = bytes([0]) + (2).to_bytes(4, "big") + (5).to_bytes(4, "big") + b"ABCDE"
+        payload = bytes([0]) + (2).to_bytes(4, "big") + (30).to_bytes(4, "big") + b"ABCDE" * 6
         frame = bytes([49]) + (len(payload) + 5).to_bytes(4, "big") + payload
         a = P.PacketAssembler()
         self.assertIsNone(a.append(frame[:20]))
         f = a.append(frame[20:])
         self.assertIsNotNone(f)
-        self.assertEqual(P.parse_page_frame(f.payload), (0, 2, b"ABCDE"))
+        self.assertEqual(P.parse_page_frame(f.payload), (0, 2, b"ABCDE" * 6))
 
     def test_info(self):
         self.assertEqual(P.parse_firmware(bytes([0, 49, 48, 55, 1, 0, 7])), "1.0.7")
