@@ -60,8 +60,15 @@ data class NotePage(
     /** Text recognised from the handwriting (OCR), if done. */
     val ocrText: String? = null,
     val updatedAt: Long = System.currentTimeMillis(),
-    val tags: List<String> = emptyList()
+    val tags: List<String> = emptyList(),
+    // Global id, the same on every device (Wi-Fi sync)
+    val uid: String = java.util.UUID.randomUUID().toString()
 )
+
+// A blank page nobody touched yet: not worth syncing (same rule as the Windows app)
+fun NotePage.isPristine(): Boolean =
+    strokes.isEmpty() && syncKey == null && !important && tags.isEmpty() &&
+        kotlin.math.abs(updatedAt - createdAt) < 2000
 
 object PageStorage {
     fun toJson(pages: List<NotePage>): String {
@@ -69,6 +76,7 @@ object PageStorage {
         for (page in pages) {
             val pObj = JSONObject()
             pObj.put("id", page.id)
+            pObj.put("uid", page.uid)
             pObj.put("title", page.title)
             pObj.put("createdAt", page.createdAt)
             pObj.put("important", page.important)
@@ -149,7 +157,8 @@ object PageStorage {
                     },
                     ocrText = if (pObj.has("ocr")) pObj.getString("ocr") else null,
                     updatedAt = pObj.optLong("updatedAt", pObj.optLong("createdAt", System.currentTimeMillis())),
-                    tags = pObj.optJSONArray("tags")?.let { a -> List(a.length()) { k -> a.getString(k) } } ?: emptyList()
+                    tags = pObj.optJSONArray("tags")?.let { a -> List(a.length()) { k -> a.getString(k) } } ?: emptyList(),
+                    uid = pObj.optString("uid", "").ifBlank { java.util.UUID.randomUUID().toString() }
                 )
             )
         }
